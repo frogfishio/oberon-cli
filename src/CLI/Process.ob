@@ -1,0 +1,23 @@
+MODULE CLI.Process;
+IMPORT CLI, P := Process;
+
+PROCEDURE ParseProcess*(spec: CLI.Spec; VAR result: CLI.Result; VAR issue: CLI.Issue): INTEGER;
+VAR args: ARRAY CLI.MaxArgs OF STRING; count, i, status: INTEGER;
+BEGIN
+  count := P.ArgumentCount(); status := CLI.Ok;
+  IF (count < 0) OR (count > CLI.MaxArgs) THEN status := CLI.TooMany
+  ELSE
+    i := 0;
+    WHILE (i < count) & (status = CLI.Ok) DO
+      IF P.Argument(i, args[i]) # P.Ok THEN
+        status := CLI.InvalidArgs; issue.kind := status; issue.expected := 0; issue.index := i; issue.offset := 0; issue.option := ""; issue.command := ""
+      END;
+      INC(i)
+    END;
+    IF status = CLI.Ok THEN status := CLI.Parse(spec, args, count, result, issue) END
+  END;
+  IF status # CLI.Ok THEN
+    IF (count < 0) OR (count > CLI.MaxArgs) THEN issue.kind := status; issue.expected := 0; issue.index := -1; issue.offset := -1; issue.option := ""; issue.command := "" END
+  END
+RETURN status END ParseProcess;
+END CLI.Process.

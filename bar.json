@@ -1,0 +1,29 @@
+{
+  "format": "oberon.bar/1",
+  "promises": [
+    { "id": "PARSE", "statement": "Reads commands, flags, bounded numbers and positional values, and keeps them after the arguments change.",
+      "clients": ["self", "process"], "faults": ["grouped"] },
+    { "id": "ERROR", "statement": "Names the argument, offset and option of the first mistake, and leaves an earlier result as it was.",
+      "clients": ["self", "process"], "faults": ["missing-value", "rollback", "offset"] },
+    { "id": "HELP", "statement": "Generates help from the same description, without the hidden options, whole or not at all.",
+      "clients": ["self", "process"], "faults": ["hidden"] }
+  ],
+  "clients": [
+    { "id": "self", "package": "tests", "profiles": ["debug", "optimized"] },
+    { "id": "process", "package": "tests", "main": "examples/Main.ob", "profiles": ["debug", "optimized"],
+      "judge": ["sh", "tests/process-check.sh", "{exe}", "{scratch}"] }
+  ],
+  "faults": [
+    { "id": "grouped", "file": "src/CLI.ob", "client": "self",
+      "old": "ELSIF s.options[k].kind = FlagKind THEN r.entries[k].present := TRUE;", "new": "ELSIF s.options[k].kind = FlagKind THEN r.entries[k].present := tokenOffset = 1;", "caught": {"at": "CLI.Present(result, \"quiet\")"} },
+    { "id": "missing-value", "file": "src/CLI.ob", "client": "self",
+      "old": "IF j+1 < LEN(token) THEN", "new": "IF j+1 <= LEN(token) THEN", "caught": {"at": "= CLI.MissingValue)"} },
+    { "id": "rollback", "file": "src/CLI.ob", "client": "self",
+      "old": "IF code = Ok THEN result := r END", "new": "result := r", "caught": {"says": "Main.ob:41:"} },
+    { "id": "offset", "file": "src/CLI.ob", "client": "self",
+      "old": "valueOffset + at", "new": "valueOffset", "caught": {"at": "(issue.offset = 12)"} },
+    { "id": "hidden", "file": "src/CLI.ob", "client": "self",
+      "old": "IF ~spec.options[i].hidden THEN", "new": "IF TRUE THEN", "caught": {"at": "ASSERT(needed = 237); FOR"} }
+  ],
+  "example": { "package": "examples", "main": "examples/Main.ob", "profile": "optimized" }
+}

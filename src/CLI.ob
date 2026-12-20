@@ -1,0 +1,311 @@
+MODULE CLI;
+IMPORT Text, UTF8 := Text.UTF8;
+
+CONST
+  Ok* = 0; HelpRequested* = 1; InvalidSpec* = 2; InvalidArgs* = 3;
+  UnknownOption* = 4; MissingValue* = 5; InvalidValue* = 6;
+  Duplicate* = 7; UnknownCommand* = 8; NoSpace* = 9; TooMany* = 10;
+  MaxOptions* = 32; MaxCommands* = 8; MaxArgs* = 64; MaxScalar* = 256;
+  FlagExpected* = 1; IntegerExpected* = 2;
+  FlagKind = 1; IntegerKind = 2;
+
+TYPE
+  Option = RECORD
+    name, short, help, scope: STRING;
+    kind, low, high: INTEGER; hidden: BOOLEAN
+  END;
+  CommandSpec = RECORD name, help: STRING END;
+  Spec* = RECORD
+    options: ARRAY MaxOptions OF Option; commands: ARRAY MaxCommands OF CommandSpec;
+    nOptions, nCommands: INTEGER; scope: STRING; initialized: BOOLEAN
+  END;
+  Entry = RECORD name: STRING; present: BOOLEAN; kind, number: INTEGER END;
+  Result* = RECORD
+    entries: ARRAY MaxOptions OF Entry; positionals: ARRAY MaxArgs OF STRING;
+    count, nOptions: INTEGER; command: STRING
+  END;
+  Issue* = RECORD index*, offset*, kind*, expected*: INTEGER; option*, command*: STRING END;
+  HelpBuffer = RECORD data: ARRAY 65536 OF BYTE; n: INTEGER; valid: BOOLEAN END;
+
+PROCEDURE Init*(VAR spec: Spec);
+VAR fresh: Spec;
+BEGIN spec := fresh; spec.initialized := TRUE END Init;
+
+PROCEDURE ValidName(s: STRING): BOOLEAN;
+VAR i, c: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := (LEN(s) > 0) & (LEN(s) <= MaxScalar); i := 0;
+  WHILE ok & (i < LEN(s)) DO
+    c := ORD(s[i]);
+    ok := ((c >= 97) & (c <= 122)) OR ((i > 0) & (c >= 48) & (c <= 57)) OR ((i > 0) & (c = 45));
+    INC(i)
+  END
+RETURN ok END ValidName;
+
+PROCEDURE FindCommand(s: Spec; name: STRING): INTEGER;
+VAR i, found: INTEGER;
+BEGIN
+  i := 0; found := -1;
+  WHILE (i < s.nCommands) & (found < 0) DO
+    IF s.commands[i].name = name THEN found := i END; INC(i)
+  END
+RETURN found END FindCommand;
+
+PROCEDURE Command*(VAR spec: Spec; name, help: STRING): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ~spec.initialized OR ~ValidName(name) OR (LEN(help) > MaxScalar) OR (FindCommand(spec, name) >= 0) THEN status := InvalidSpec
+  ELSIF spec.nCommands = MaxCommands THEN status := TooMany
+  ELSE spec.commands[spec.nCommands].name := name; spec.commands[spec.nCommands].help := help; INC(spec.nCommands); status := Ok END
+RETURN status END Command;
+
+PROCEDURE Scope*(VAR spec: Spec; name: STRING): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ~spec.initialized OR ((LEN(name) > 0) & (FindCommand(spec, name) < 0)) THEN status := InvalidSpec
+  ELSE spec.scope := name; status := Ok END
+RETURN status END Scope;
+
+PROCEDURE FindOption(s: Spec; name: STRING): INTEGER;
+VAR i, found: INTEGER;
+BEGIN
+  i := 0; found := -1;
+  WHILE (i < s.nOptions) & (found < 0) DO IF s.options[i].name = name THEN found := i END; INC(i) END
+RETURN found END FindOption;
+
+PROCEDURE Add(VAR spec: Spec; name, short, help: STRING; kind, low, high: INTEGER): INTEGER;
+VAR status, i: INTEGER; clash: BOOLEAN;
+BEGIN
+  clash := FALSE;
+  FOR i := 0 TO spec.nOptions-1 DO
+    IF (spec.options[i].name = name) OR ((LEN(short) > 0) & (spec.options[i].short = short)) THEN clash := TRUE END
+  END;
+  IF ~spec.initialized OR ~ValidName(name) OR (name = "help") OR (short = "h") OR
+     (LEN(short) > 1) OR ((LEN(short) = 1) & ~ValidName(short)) OR (LEN(help) > MaxScalar) OR
+     (kind = IntegerKind) & (low > high) OR clash THEN status := InvalidSpec
+  ELSIF spec.nOptions = MaxOptions THEN status := TooMany
+  ELSE
+    i := spec.nOptions; spec.options[i].name := name; spec.options[i].short := short;
+    spec.options[i].help := help; spec.options[i].scope := spec.scope;
+    spec.options[i].kind := kind; spec.options[i].low := low; spec.options[i].high := high;
+    INC(spec.nOptions); status := Ok
+  END
+RETURN status END Add;
+
+PROCEDURE Flag*(VAR spec: Spec; name, short, help: STRING): INTEGER;
+RETURN Add(spec, name, short, help, FlagKind, 0, 0) END Flag;
+PROCEDURE Integer*(VAR spec: Spec; name, short: STRING; low, high: INTEGER; help: STRING): INTEGER;
+RETURN Add(spec, name, short, help, IntegerKind, low, high) END Integer;
+PROCEDURE Hide*(VAR spec: Spec; name: STRING): INTEGER;
+VAR i, status: INTEGER;
+BEGIN
+  i := FindOption(spec, name);
+  IF ~spec.initialized OR (i < 0) THEN status := InvalidSpec
+  ELSIF spec.options[i].scope # spec.scope THEN status := InvalidSpec
+  ELSE spec.options[i].hidden := TRUE; status := Ok END
+RETURN status END Hide;
+
+PROCEDURE Fail(VAR issue: Issue; code, index, offset: INTEGER; option, command: STRING): INTEGER;
+BEGIN issue.kind := code; issue.expected := 0; issue.index := index; issue.offset := offset; issue.option := option; issue.command := command
+RETURN code END Fail;
+
+PROCEDURE Number(text: STRING; VAR value: INTEGER; VAR offset: INTEGER): BOOLEAN;
+VAR i, digit, v, last: INTEGER; neg, ok: BOOLEAN;
+BEGIN
+  i := 0; v := 0; neg := FALSE; ok := LEN(text) > 0;
+  IF ok & (text[0] = "-") THEN neg := TRUE; INC(i) END;
+  IF i = LEN(text) THEN ok := FALSE END;
+  WHILE ok & (i < LEN(text)) DO
+    digit := ORD(text[i]) - 48;
+    IF (digit < 0) OR (digit > 9) THEN ok := FALSE
+    ELSE
+      last := 7; IF neg THEN last := 8 END;
+      IF (v < -922337203685477580) OR ((v = -922337203685477580) & (digit > last)) THEN ok := FALSE
+      ELSE v := v*10-digit; INC(i) END
+    END
+  END;
+  offset := i;
+  IF ok THEN IF ~neg THEN v := -v END; value := v END
+RETURN ok END Number;
+
+PROCEDURE Apply(s: Spec; VAR r: Result; VAR issue: Issue; k: INTEGER; value: STRING;
+                tokenIndex, tokenOffset, valueIndex, valueOffset: INTEGER): INTEGER;
+VAR status, number, at: INTEGER; valid: BOOLEAN;
+BEGIN
+  IF (LEN(s.options[k].scope) > 0) & (s.options[k].scope # r.command) THEN
+    status := Fail(issue, UnknownOption, tokenIndex, tokenOffset, s.options[k].name, r.command)
+  ELSIF (s.options[k].kind = IntegerKind) & r.entries[k].present THEN
+    status := Fail(issue, Duplicate, tokenIndex, tokenOffset, s.options[k].name, r.command)
+  ELSIF s.options[k].kind = FlagKind THEN r.entries[k].present := TRUE; status := Ok
+  ELSE
+    valid := Number(value, number, at);
+    IF ~valid OR (number < s.options[k].low) OR (number > s.options[k].high) THEN
+      status := Fail(issue, InvalidValue, valueIndex, valueOffset + at, s.options[k].name, r.command)
+    ELSE r.entries[k].present := TRUE; r.entries[k].number := number; status := Ok END
+  END
+RETURN status END Apply;
+
+PROCEDURE Parse*(spec: Spec; args: ARRAY OF STRING; count: INTEGER;
+                 VAR result: Result; VAR issue: Issue): INTEGER;
+VAR r: Result; blank: Issue; token, name, val, short: STRING;
+    i, j, k, q, code, valueIndex, valueOffset, optionOffset, optionIndex: INTEGER;
+    stop, matched, valid: BOOLEAN;
+BEGIN
+  issue := blank; issue.index := -1; issue.offset := -1; code := Ok;
+  IF ~spec.initialized THEN code := Fail(issue, InvalidSpec, -1, -1, "", "")
+  ELSIF (count < 0) OR (count > LEN(args)) THEN code := Fail(issue, InvalidArgs, -1, -1, "", "")
+  ELSIF count > MaxArgs THEN code := Fail(issue, TooMany, -1, -1, "", "")
+  ELSE
+    FOR i := 0 TO spec.nOptions-1 DO r.entries[i].name := spec.options[i].name; r.entries[i].kind := spec.options[i].kind END;
+    r.nOptions := spec.nOptions; i := 0; stop := FALSE;
+    WHILE (i < count) & (code = Ok) DO
+      token := args[i]; optionIndex := i; k := -1;
+      IF LEN(token) > MaxScalar THEN code := Fail(issue, TooMany, i, MaxScalar, "", r.command)
+      ELSIF ~stop & (token = "--") THEN stop := TRUE
+      ELSIF ~stop & (LEN(token) > 2) & (token[0] = "-") & (token[1] = "-") THEN
+        j := 2; WHILE (j < LEN(token)) & (token[j] # "=") DO INC(j) END;
+        valid := Text.Substr(token, 2, j-2, name); ASSERT(valid);
+        IF (name = "help") & (j = LEN(token)) THEN code := HelpRequested
+        ELSE
+          k := FindOption(spec, name);
+          IF k < 0 THEN code := Fail(issue, UnknownOption, i, 2, name, r.command)
+          ELSIF (LEN(spec.options[k].scope) > 0) & (spec.options[k].scope # r.command) THEN
+            code := Fail(issue, UnknownOption, i, 2, name, r.command)
+          ELSIF (spec.options[k].kind = FlagKind) & (j < LEN(token)) THEN
+            code := Fail(issue, InvalidValue, i, j, name, r.command)
+          ELSIF spec.options[k].kind = FlagKind THEN
+            code := Apply(spec, r, issue, k, "", i, 2, i, j)
+          ELSE
+            valueIndex := i; valueOffset := j+1;
+            IF j < LEN(token) THEN valid := Text.Substr(token, j+1, LEN(token)-j-1, val); ASSERT(valid)
+            ELSIF i+1 >= count THEN code := Fail(issue, MissingValue, i, j, name, r.command)
+            ELSE INC(i); val := args[i]; valueIndex := i; valueOffset := 0 END;
+            IF code = Ok THEN
+              IF LEN(val) > MaxScalar THEN code := Fail(issue, TooMany, valueIndex, MaxScalar, name, r.command)
+              ELSE code := Apply(spec, r, issue, k, val, optionIndex, 2, valueIndex, valueOffset) END
+            END
+          END
+        END
+      ELSIF ~stop & (LEN(token) > 1) & (token[0] = "-") THEN
+        j := 1;
+        WHILE (j < LEN(token)) & (code = Ok) DO
+          valid := Text.Substr(token, j, 1, short); ASSERT(valid); optionOffset := j;
+          IF short = "h" THEN code := HelpRequested
+          ELSE
+            k := -1; q := 0;
+            WHILE (q < spec.nOptions) & (k < 0) DO
+              IF spec.options[q].short = short THEN k := q END; INC(q)
+            END;
+            IF k < 0 THEN code := Fail(issue, UnknownOption, i, j, short, r.command)
+            ELSIF (LEN(spec.options[k].scope) > 0) & (spec.options[k].scope # r.command) THEN
+              code := Fail(issue, UnknownOption, i, j, spec.options[k].name, r.command)
+            ELSIF spec.options[k].kind = FlagKind THEN code := Apply(spec, r, issue, k, "", i, j, i, j)
+            ELSE
+              valueIndex := i; valueOffset := j+1;
+              IF j+1 < LEN(token) THEN valid := Text.Substr(token, j+1, LEN(token)-j-1, val); ASSERT(valid)
+              ELSIF i+1 >= count THEN code := Fail(issue, MissingValue, i, j, spec.options[k].name, r.command)
+              ELSE INC(i); val := args[i]; valueIndex := i; valueOffset := 0 END;
+              IF code = Ok THEN
+                IF LEN(val) > MaxScalar THEN code := Fail(issue, TooMany, valueIndex, MaxScalar, spec.options[k].name, r.command)
+                ELSE code := Apply(spec, r, issue, k, val, optionIndex, optionOffset, valueIndex, valueOffset) END
+              END;
+              j := LEN(token)
+            END
+          END;
+          INC(j)
+        END
+      ELSIF ~stop & (spec.nCommands > 0) & (LEN(r.command) = 0) THEN
+        matched := FindCommand(spec, token) >= 0;
+        IF matched THEN r.command := token ELSE code := Fail(issue, UnknownCommand, i, 0, "", "") END
+      ELSE
+        r.positionals[r.count] := token; INC(r.count)
+      END;
+      IF (code # Ok) & (code # HelpRequested) & (k >= 0) THEN issue.expected := spec.options[k].kind END;
+      INC(i)
+    END;
+    IF (code = Ok) & (spec.nCommands > 0) & (LEN(r.command) = 0) THEN
+      code := Fail(issue, UnknownCommand, count, 0, "", "")
+    END;
+    IF code = Ok THEN result := r END
+  END
+RETURN code END Parse;
+
+PROCEDURE Present*(result: Result; name: STRING): BOOLEAN;
+VAR i: INTEGER; found: BOOLEAN;
+BEGIN
+  i := 0; found := FALSE;
+  WHILE i < result.nOptions DO
+    IF (result.entries[i].name = name) & result.entries[i].present THEN found := TRUE END; INC(i)
+  END
+RETURN found END Present;
+
+PROCEDURE GetInt*(result: Result; name: STRING; VAR value: INTEGER): BOOLEAN;
+VAR i: INTEGER; found: BOOLEAN;
+BEGIN
+  i := 0; found := FALSE;
+  WHILE i < result.nOptions DO
+    IF (result.entries[i].name = name) & result.entries[i].present & (result.entries[i].kind = IntegerKind) THEN
+      value := result.entries[i].number; found := TRUE
+    END;
+    INC(i)
+  END
+RETURN found END GetInt;
+
+PROCEDURE Positional*(result: Result; index: INTEGER; VAR value: STRING): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := (index >= 0) & (index < result.count);
+  IF ok THEN value := result.positionals[index] END
+RETURN ok END Positional;
+PROCEDURE Selected*(result: Result): STRING; RETURN result.command END Selected;
+
+PROCEDURE Append(VAR out: HelpBuffer; text: STRING);
+VAR i, status: INTEGER;
+BEGIN
+  i := 0;
+  WHILE (i < LEN(text)) & out.valid DO
+    status := UTF8.Encode(out.data, out.n, ORD(text[i]));
+    IF status # UTF8.Ok THEN out.valid := FALSE END;
+    INC(i)
+  END
+END Append;
+
+PROCEDURE Newline(VAR out: HelpBuffer);
+BEGIN
+  IF out.n < LEN(out.data) THEN out.data[out.n] := 10; INC(out.n) ELSE out.valid := FALSE END
+END Newline;
+
+PROCEDURE Help*(spec: Spec; program: STRING; VAR dst: ARRAY OF BYTE; VAR needed: INTEGER): INTEGER;
+VAR out: HelpBuffer; i, status: INTEGER;
+BEGIN
+  out.valid := TRUE; out.n := 0;
+  IF ~spec.initialized OR (LEN(program) > MaxScalar) THEN status := InvalidSpec
+  ELSE
+    Append(out, "Usage: "); Append(out, program);
+    IF spec.nCommands > 0 THEN Append(out, " <command>") END;
+    Append(out, " [options]"); Newline(out);
+    IF spec.nCommands > 0 THEN
+      Append(out, "Commands:"); Newline(out);
+      FOR i := 0 TO spec.nCommands-1 DO
+        Append(out, "  "); Append(out, spec.commands[i].name); Append(out, "  ");
+        Append(out, spec.commands[i].help); Newline(out)
+      END
+    END;
+    Append(out, "Options:"); Newline(out);
+    FOR i := 0 TO spec.nOptions-1 DO
+      IF ~spec.options[i].hidden THEN
+        Append(out, "  --"); Append(out, spec.options[i].name);
+        IF LEN(spec.options[i].short) > 0 THEN Append(out, " (-"); Append(out, spec.options[i].short); Append(out, ")") END;
+        IF spec.options[i].kind = IntegerKind THEN Append(out, " <integer>") END;
+        IF LEN(spec.options[i].scope) > 0 THEN Append(out, " ["); Append(out, spec.options[i].scope); Append(out, "]") END;
+        Append(out, "  "); Append(out, spec.options[i].help); Newline(out)
+      END
+    END;
+    Append(out, "  --help (-h)  Show help"); Newline(out);
+    needed := out.n;
+    IF ~out.valid THEN status := InvalidSpec
+    ELSIF out.n > LEN(dst) THEN status := NoSpace
+    ELSE FOR i := 0 TO out.n-1 DO dst[i] := out.data[i] END; status := Ok END
+  END
+RETURN status END Help;
+END CLI.
