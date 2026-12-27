@@ -1,0 +1,618 @@
+(*! Does your program take options such as --port 8080 or --log FILE, or a list of files? This reads them, refuses what you did not
+    declare, and writes the text for --help. Start with CLI.Process.ParseProcess, which takes the arguments that the program was started with. *)
+(** Options, plain arguments and commands of a program, declared once: the same description reads the arguments and writes the help.
+
+    Call `Init`, then `Flag`, `Integer`, `Text`, `Argument` and `Command` for each thing that you accept. ParseProcess in CLI.Process reads the
+    arguments of the program, and `Parse` those of an array. Ask the result with `Present`, `GetInt`, `GetText`, `Selected` and
+    `Positional`. `Explain` says in a sentence what the user did wrong.
+
+    Accepted are --name, --name value, --name=value, -n, -n value, -nvalue and several short ones in a row, such as -vq. After -- everything
+    is a value. Names are never completed: --por is not --port. A single - is a value.
+
+    There are three kinds of options: flags, whole numbers in a range, and texts. There is no limit on the number or the length of
+    arguments, options, commands and texts, except memory. All types are plain values: a copy goes its own way, and nothing has to be closed. *)
+MODULE CLI;
+IMPORT T := Text, M := Bytes.Managed, IO, C := IO.Console;
+
+CONST
+  (** The call did what it says. *)
+  Ok* = 0;
+  (** The user asked for help with --help or -h: print HelpText. It is not an error. *)
+  HelpRequested* = 1;
+  (** Your description is wrong, or `Init` was not called: a mistake in the program, not of the user. *)
+  InvalidSpec* = 2;
+  (** The arguments could not be read, or the array has fewer than `count`. *)
+  InvalidArgs* = 3;
+  (** There is no such option, or not for this command. *)
+  UnknownOption* = 4;
+  (** An option that needs a number or a text has none behind it. *)
+  MissingValue* = 5;
+  (** Not a whole number, outside its range, or a value for a flag that takes none. *)
+  InvalidValue* = 6;
+  (** An option with a number or a text was given twice. A flag may be repeated. *)
+  Duplicate* = 7;
+  (** The first plain argument is not a command, or there is none although the Spec has commands. *)
+  UnknownCommand* = 8;
+  (** The array for `Help` is too small. *)
+  NoSpace* = 9;
+  (** A plain argument is missing that has to be there. *)
+  MissingArgument* = 10;
+  (** More plain arguments than were declared with `Argument`. *)
+  UnexpectedArgument* = 11;
+  (** For `expected` in an Issue: the option is a flag. *)
+  FlagExpected* = 101;
+  (** For `expected` in an Issue: the option needs a whole number. *)
+  IntegerExpected* = 102;
+  (** For `expected` in an Issue: the option needs a text. *)
+  TextExpected* = 103;
+  (** For `Argument`: exactly one. *)
+  One* = 111;
+  (** For `Argument`: one or none. *)
+  Optional* = 112;
+  (** For `Argument`: at least one. *)
+  OneOrMore* = 113;
+  (** For `Argument`: as many as the user likes, or none. *)
+  AnyNumber* = 114;
+  Longest = 200;   (* LIMITS.md#name-in-a-message *)
+  Lowest = -9223372036854775807 - 1; Highest = 9223372036854775807;   (* LIMITS.md#whole-numbers-of-oberon *)
+
+TYPE
+  (* Lists of any length that are plain values. A record with a fixed array would limit them, and one with a
+     pointer would have to be closed. A list of texts is all of them in a row, and where each of them ends. *)
+  Numbers = RECORD data: BYTES; count: INTEGER END;
+  Texts = RECORD all: STRING; ends: Numbers END;
+  (** A list of arguments of any length, for ParseList. A new one is empty. *)
+  Arguments* = RECORD list: Texts END;
+  (** What a program accepts. Call `Init` first. *)
+  Spec* = RECORD
+    names, shorts, helps, scopes: Texts;   (* of the options *)
+    kinds, lows, highs: Numbers;
+    hidden, commands, commandHelps: Texts;
+    arguments, argumentHelps, argumentScopes: Texts; counts: Numbers;   (* the plain arguments *)
+    scope: STRING; initialized: BOOLEAN
+  END;
+  (** What the user asked for. Read it with `Selected`, `Present`, `GetInt`, `GetText` and `Positional`. Only a call that returns Ok changes
+      it.
+
+      Three mistakes in a program end it, with a sentence on standard error that names the option: to ask for an option that was never
+      declared, to ask for the number or the text of an option of another kind, and to ask a Result that no call has filled. *)
+  Result* = RECORD
+    filled: BOOLEAN; names: Texts; kinds: Numbers;                    (* the options that were declared *)
+    given, positionals: Texts; command: STRING;                      (* those that are there, and the rest *)
+    integers: Texts; values: Numbers; texts, contents: Texts         (* those with a value, and the values *)
+  END;
+  (** The first mistake in the arguments. `Explain` makes a sentence of it. It never holds the value itself, since that could be a secret.
+
+      `status`: the status that was returned. It is Ok if there was no mistake, also after HelpRequested.
+      `index`: which argument, from 0. It is their number if a command or a plain argument is missing, and -1 if it is
+        about none of them.
+      `offset`: the character in it, from 0, or -1.
+      `option`: the option, without hyphens, or the name of the plain argument that is missing, or "".
+      `command`: the command that was chosen before, or "".
+      `expected`: FlagExpected, IntegerExpected or TextExpected if the option is known, else 0. TextExpected as well after InvalidArgs if
+        the argument is not a text in UTF-8. *)
+  Issue* = RECORD
+    index*, offset*, status*, expected*: INTEGER; option*, command*: STRING;
+    low, high: INTEGER; scope, commands: STRING; short, absent: BOOLEAN      (* for Explain *)
+  END;
+
+(* ---- Lists ---- *)
+
+(* Hand over the only reference, so that + can extend the value in place. *)
+PROCEDURE TakeBytes(VAR data: BYTES): BYTES;
+VAR result, none: BYTES;
+BEGIN result := data; data := none
+RETURN result END TakeBytes;
+
+PROCEDURE TakeText(VAR text: STRING): STRING;
+VAR result: STRING;
+BEGIN result := text; text := ""
+RETURN result END TakeText;
+
+PROCEDURE AddNumber(VAR n: Numbers; x: INTEGER);
+VAR raw: ARRAY 8 OF BYTE; i: INTEGER; piece: BYTES;   (* LIMITS.md#bytes-of-a-number *)
+BEGIN
+  FOR i := 0 TO 7 DO raw[i] := x MOD 256; x := x DIV 256 END;   (* LIMITS.md#bytes-of-a-number *)
+  ASSERT(M.Freeze(raw, 8, piece) = M.Ok); n.data := TakeBytes(n.data) + piece; INC(n.count)
+END AddNumber;
+
+PROCEDURE NumberAt(n: Numbers; index: INTEGER): INTEGER;
+VAR i, x: INTEGER;
+BEGIN
+  x := n.data[8 * index + 7]; IF x >= 128 THEN DEC(x, 256) END;
+  FOR i := 6 TO 0 BY -1 DO x := x * 256 + n.data[8 * index + i] END
+RETURN x END NumberAt;
+
+PROCEDURE AddText(VAR t: Texts; s: STRING);
+BEGIN t.all := TakeText(t.all) + s; AddNumber(t.ends, LEN(t.all))
+END AddText;
+
+PROCEDURE StartOf(t: Texts; index: INTEGER): INTEGER;
+VAR start: INTEGER;
+BEGIN IF index > 0 THEN start := NumberAt(t.ends, index - 1) END
+RETURN start END StartOf;
+
+PROCEDURE TextAt(t: Texts; index: INTEGER): STRING;
+VAR start: INTEGER; s: STRING;
+BEGIN start := StartOf(t, index); ASSERT(T.Substr(t.all, start, NumberAt(t.ends, index) - start, s))
+RETURN s END TextAt;
+
+(* The place of the first text equal to s, or -1. *)
+PROCEDURE Find(t: Texts; s: STRING): INTEGER;
+VAR i, k, start, stop, found: INTEGER;
+BEGIN
+  i := 0; start := 0; found := -1;
+  WHILE (i < t.ends.count) & (found < 0) DO
+    stop := NumberAt(t.ends, i);
+    IF stop - start = LEN(s) THEN
+      k := 0; WHILE (k < LEN(s)) & (t.all[start + k] = s[k]) DO INC(k) END;
+      IF k = LEN(s) THEN found := i END
+    END;
+    start := stop; INC(i)
+  END
+RETURN found END Find;
+
+(* ---- The description ---- *)
+
+(** Start a description with no options and no commands. Everything that was in it is forgotten. *)
+PROCEDURE Init*(VAR spec: Spec);
+VAR fresh: Spec;
+BEGIN spec := fresh; spec.initialized := TRUE END Init;
+
+PROCEDURE ValidName(s: STRING): BOOLEAN;
+VAR i, c: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := (LEN(s) > 0); i := 0;
+  WHILE ok & (i < LEN(s)) DO
+    c := ORD(s[i]);
+    ok := ((c >= 97) & (c <= 122)) OR ((i > 0) & (c >= 48) & (c <= 57)) OR ((i > 0) & (c = 45));
+    INC(i)
+  END
+RETURN ok END ValidName;
+
+(** Add a command, such as `serve` in `prog serve --port 80`. With at least one command, the first value must be one.
+    A name has small letters, digits and -, and begins with a letter. InvalidSpec if it does not, or if the command is there already. *)
+PROCEDURE Command*(VAR spec: Spec; name, help: STRING): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ~spec.initialized OR ~ValidName(name) OR (Find(spec.commands, name) >= 0) THEN status := InvalidSpec
+  ELSE AddText(spec.commands, name); AddText(spec.commandHelps, help); status := Ok END
+RETURN status END Command;
+
+(** The options that you add from now on belong to this command only, and the user has to write them after it. "" means every command,
+    as after `Init`. InvalidSpec if there is no such command yet. *)
+PROCEDURE Scope*(VAR spec: Spec; name: STRING): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ~spec.initialized OR ((LEN(name) > 0) & (Find(spec.commands, name) < 0)) THEN status := InvalidSpec
+  ELSE spec.scope := name; status := Ok END
+RETURN status END Scope;
+
+PROCEDURE Add(VAR spec: Spec; name, short, help: STRING; kind, low, high: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ~spec.initialized OR ~ValidName(name) OR (name = "help") OR (short = "h") OR
+     (LEN(short) > 1) OR ((LEN(short) = 1) & (~ValidName(short) OR (Find(spec.shorts, short) >= 0))) OR
+     (kind = IntegerExpected) & (low > high) OR (Find(spec.names, name) >= 0) THEN status := InvalidSpec
+  ELSE
+    AddText(spec.names, name); AddText(spec.shorts, short); AddText(spec.helps, help); AddText(spec.scopes, spec.scope);
+    AddNumber(spec.kinds, kind); AddNumber(spec.lows, low); AddNumber(spec.highs, high); status := Ok
+  END
+RETURN status END Add;
+
+(** Add an option without a value. `name` is used as --name, and `short`, one small letter or "" for none, as -s.
+    The rule for names is that of `Command`. InvalidSpec if one of them is taken, also by a command's own option, or is help or h. *)
+PROCEDURE Flag*(VAR spec: Spec; name, short, help: STRING): INTEGER;
+RETURN Add(spec, name, short, help, FlagExpected, 0, 0) END Flag;
+(** Add an option with a whole number from `low` to `high`, both allowed, written in digits with -
+    in front if negative. The names are as for `Flag`. InvalidSpec for those reasons, or if `low` is above `high`. *)
+PROCEDURE Integer*(VAR spec: Spec; name, short: STRING; low, high: INTEGER; help: STRING): INTEGER;
+RETURN Add(spec, name, short, help, IntegerExpected, low, high) END Integer;
+(** Add an option with a text, such as the name of a file. The names are as for `Flag`. Every text is taken, also an empty one as in
+    --name=. One that begins with a hyphen has to be written --name=-text: in --name --other the text was forgotten, and that is
+    MissingValue. *)
+PROCEDURE Text*(VAR spec: Spec; name, short, help: STRING): INTEGER;
+RETURN Add(spec, name, short, help, TextExpected, 0, 0) END Text;
+(* Whether two scopes have a command in common. *)
+PROCEDURE Meet(a, b: STRING): BOOLEAN;
+RETURN (a = "") OR (b = "") OR (a = b) END Meet;
+
+(*! Does your program take files or names? Declare them, also if there may be any number: whatever is not declared is refused. *)
+(** Add a plain argument, such as the FILE in `prog FILE`. `count` is One, Optional, OneOrMore or AnyNumber. The user gives them in the order
+    in which you add them, and you read them with `Positional`. `name` is for the help and for `Explain`, which show it in capitals. After
+    `Scope` it belongs to that command.
+
+    InvalidSpec if the name breaks the rule of `Command` or the same command has an argument of this name, if one that has to be there comes
+    after one that may be left out, and if one comes after OneOrMore or AnyNumber: it would be unclear which is which. *)
+PROCEDURE Argument*(VAR spec: Spec; name: STRING; count: INTEGER; help: STRING): INTEGER;
+VAR i, before, status: INTEGER;
+BEGIN
+  IF ~spec.initialized OR ~ValidName(name) OR (count < One) OR (count > AnyNumber) THEN status := InvalidSpec
+  ELSE
+    status := Ok;
+    FOR i := 0 TO spec.arguments.ends.count - 1 DO
+      IF Meet(TextAt(spec.argumentScopes, i), spec.scope) THEN
+        before := NumberAt(spec.counts, i);
+        IF (TextAt(spec.arguments, i) = name) OR (before >= OneOrMore) OR (before = Optional) & ((count = One) OR (count = OneOrMore)) THEN
+          status := InvalidSpec
+        END
+      END
+    END;
+    IF status = Ok THEN
+      AddText(spec.arguments, name); AddText(spec.argumentHelps, help); AddText(spec.argumentScopes, spec.scope); AddNumber(spec.counts, count)
+    END
+  END
+RETURN status END Argument;
+(** Leave this option out of the help. It still works. Set the same Scope as when you added it, otherwise InvalidSpec. *)
+PROCEDURE Hide*(VAR spec: Spec; name: STRING): INTEGER;
+VAR i, status: INTEGER;
+BEGIN
+  i := Find(spec.names, name);
+  IF ~spec.initialized OR (i < 0) THEN status := InvalidSpec
+  ELSIF TextAt(spec.scopes, i) # spec.scope THEN status := InvalidSpec
+  ELSE AddText(spec.hidden, name); status := Ok END
+RETURN status END Hide;
+
+PROCEDURE Fail(VAR issue: Issue; code, index, offset: INTEGER; option, command: STRING): INTEGER;
+BEGIN issue.status := code; issue.expected := 0; issue.index := index; issue.offset := offset;
+  issue.option := option; issue.command := command
+RETURN code END Fail;
+
+PROCEDURE Number(text: STRING; VAR value: INTEGER; VAR offset: INTEGER): BOOLEAN;
+VAR i, digit, v, last: INTEGER; neg, ok: BOOLEAN;
+BEGIN
+  i := 0; v := 0; neg := FALSE; ok := LEN(text) > 0;
+  IF ok & (text[0] = "-") THEN neg := TRUE; INC(i) END;
+  IF i = LEN(text) THEN ok := FALSE END;
+  WHILE ok & (i < LEN(text)) DO
+    digit := ORD(text[i]) - 48;
+    IF (digit < 0) OR (digit > 9) THEN ok := FALSE
+    ELSE
+      last := 7; IF neg THEN last := 8 END;
+      (* LIMITS.md#whole-numbers-of-oberon *)
+      IF (v < -922337203685477580) OR ((v = -922337203685477580) & (digit > last)) THEN ok := FALSE
+      ELSE v := v*10-digit; INC(i) END
+    END
+  END;
+  offset := i;
+  IF ok THEN IF ~neg THEN v := -v END; value := v END
+RETURN ok END Number;
+
+(* Whether option k may be used with this command. *)
+PROCEDURE InScope(s: Spec; k: INTEGER; command: STRING): BOOLEAN;
+VAR scope: STRING;
+BEGIN scope := TextAt(s.scopes, k)
+RETURN (scope = "") OR (scope = command) END InScope;
+
+PROCEDURE Apply(s: Spec; VAR r: Result; VAR issue: Issue; k: INTEGER; value: STRING;
+                tokenIndex, tokenOffset, valueIndex, valueOffset: INTEGER): INTEGER;
+VAR status, number, at: INTEGER; name: STRING;
+BEGIN
+  name := TextAt(s.names, k); status := Ok;
+  IF NumberAt(s.kinds, k) = FlagExpected THEN IF Find(r.given, name) < 0 THEN AddText(r.given, name) END
+  ELSIF Find(r.given, name) >= 0 THEN status := Fail(issue, Duplicate, tokenIndex, tokenOffset, name, r.command)
+  ELSIF NumberAt(s.kinds, k) = TextExpected THEN AddText(r.given, name); AddText(r.texts, name); AddText(r.contents, value)
+  ELSIF ~Number(value, number, at) OR (number < NumberAt(s.lows, k)) OR (number > NumberAt(s.highs, k)) THEN
+    status := Fail(issue, InvalidValue, valueIndex, valueOffset + at, name, r.command)
+  ELSE AddText(r.given, name); AddText(r.integers, name); AddNumber(r.values, number)
+  END
+RETURN status END Apply;
+
+(* Whether the argument after an option cannot be its value: there is none, or a text was forgotten and the next option follows. *)
+PROCEDURE NoValue(s: Spec; k: INTEGER; args: Arguments; next: INTEGER): BOOLEAN;
+VAR text: STRING; none: BOOLEAN;
+BEGIN
+  none := next >= args.list.ends.count;
+  IF ~none & (NumberAt(s.kinds, k) = TextExpected) THEN text := TextAt(args.list, next); none := (LEN(text) > 1) & (text[0] = "-") END
+RETURN none END NoValue;
+
+(* How many plain arguments this command takes, from `least` to `most`, or any number of them if `many`. *)
+PROCEDURE Count(s: Spec; command: STRING; VAR least, most: INTEGER; VAR many: BOOLEAN);
+VAR i, count: INTEGER;
+BEGIN
+  least := 0; most := 0; many := FALSE;
+  FOR i := 0 TO s.arguments.ends.count - 1 DO
+    IF Meet(TextAt(s.argumentScopes, i), command) THEN
+      count := NumberAt(s.counts, i); INC(most);
+      IF (count = One) OR (count = OneOrMore) THEN INC(least) END;
+      IF count >= OneOrMore THEN many := TRUE END
+    END
+  END
+END Count;
+
+(* The name of the plain argument at this place. *)
+PROCEDURE NameOf(s: Spec; command: STRING; place: INTEGER): STRING;
+VAR i: INTEGER; name: STRING;
+BEGIN
+  FOR i := 0 TO s.arguments.ends.count - 1 DO
+    IF Meet(TextAt(s.argumentScopes, i), command) THEN IF place = 0 THEN name := TextAt(s.arguments, i) END; DEC(place) END
+  END
+RETURN name END NameOf;
+
+(* serve, stop *)
+PROCEDURE Listed(t: Texts): STRING;
+VAR all: STRING; i: INTEGER;
+BEGIN
+  FOR i := 0 TO t.ends.count - 1 DO IF i > 0 THEN all := all + ", " END; all := all + TextAt(t, i) END
+RETURN all END Listed;
+
+(** Add one argument at the end of the list. *)
+PROCEDURE Append*(VAR args: Arguments; text: STRING);
+BEGIN AddText(args.list, text)
+END Append;
+
+(** Read a list of arguments, without the name of the program. `result` changes only with Ok. `issue` is always set: after a mistake of the
+    user it says what and where.
+
+    HelpRequested is returned at the first --help or -h if nothing before it is wrong. A plain argument that starts with a hyphen,
+    such as -5, has to come after -- *)
+PROCEDURE ParseList*(spec: Spec; args: Arguments; VAR result: Result; VAR issue: Issue): INTEGER;
+VAR r: Result; blank: Issue; token, name, val: STRING;
+    i, j, k, code, count, valueIndex, valueOffset, optionOffset, optionIndex: INTEGER;
+    least, most: INTEGER; stop, many: BOOLEAN;
+BEGIN
+  issue := blank; issue.index := -1; issue.offset := -1; code := Ok;
+  IF ~spec.initialized THEN code := Fail(issue, InvalidSpec, -1, -1, "", "")
+  ELSE
+    count := args.list.ends.count; i := 0; stop := FALSE; Count(spec, "", least, most, many);
+    WHILE (i < count) & (code = Ok) DO
+      token := TextAt(args.list, i); optionIndex := i; k := -1;
+      IF ~stop & (token = "--") THEN stop := TRUE
+      ELSIF ~stop & (LEN(token) > 2) & (token[0] = "-") & (token[1] = "-") THEN   (* LIMITS.md#hyphens *)
+        j := 2; WHILE (j < LEN(token)) & (token[j] # "=") DO INC(j) END;
+        ASSERT(T.Substr(token, 2, j-2, name));
+        IF (name = "help") & (j = LEN(token)) THEN code := HelpRequested
+        ELSIF name = "help" THEN code := Fail(issue, InvalidValue, i, j, name, r.command); issue.expected := FlagExpected
+        ELSE
+          k := Find(spec.names, name);
+          IF k < 0 THEN code := Fail(issue, UnknownOption, i, 2, name, r.command)
+          ELSIF ~InScope(spec, k, r.command) THEN
+            code := Fail(issue, UnknownOption, i, 2, name, r.command)
+          ELSIF (NumberAt(spec.kinds, k) = FlagExpected) & (j < LEN(token)) THEN
+            code := Fail(issue, InvalidValue, i, j, name, r.command)
+          ELSIF NumberAt(spec.kinds, k) = FlagExpected THEN
+            code := Apply(spec, r, issue, k, "", i, 2, i, j)
+          ELSE
+            valueIndex := i; valueOffset := j+1;
+            IF j < LEN(token) THEN ASSERT(T.Substr(token, j+1, LEN(token)-j-1, val))
+            ELSIF NoValue(spec, k, args, i+1) THEN code := Fail(issue, MissingValue, i, j, name, r.command)
+            ELSE INC(i); val := TextAt(args.list, i); valueIndex := i; valueOffset := 0 END;
+            IF code = Ok THEN code := Apply(spec, r, issue, k, val, optionIndex, 2, valueIndex, valueOffset) END
+          END
+        END
+      ELSIF ~stop & (LEN(token) > 1) & (token[0] = "-") THEN
+        j := 1;
+        WHILE (j < LEN(token)) & (code = Ok) DO
+          ASSERT(T.Substr(token, j, 1, name)); optionOffset := j;
+          IF name = "h" THEN code := HelpRequested
+          ELSE
+            k := Find(spec.shorts, name);
+            IF k < 0 THEN code := Fail(issue, UnknownOption, i, j, name, r.command); issue.short := TRUE
+            ELSIF ~InScope(spec, k, r.command) THEN
+              code := Fail(issue, UnknownOption, i, j, TextAt(spec.names, k), r.command)
+            ELSIF NumberAt(spec.kinds, k) = FlagExpected THEN code := Apply(spec, r, issue, k, "", i, j, i, j)
+            ELSE
+              valueIndex := i; valueOffset := j+1;
+              IF j+1 < LEN(token) THEN ASSERT(T.Substr(token, j+1, LEN(token)-j-1, val))
+              ELSIF NoValue(spec, k, args, i+1) THEN code := Fail(issue, MissingValue, i, j, TextAt(spec.names, k), r.command)
+              ELSE INC(i); val := TextAt(args.list, i); valueIndex := i; valueOffset := 0 END;
+              IF code = Ok THEN code := Apply(spec, r, issue, k, val, optionIndex, optionOffset, valueIndex, valueOffset) END;
+              j := LEN(token)
+            END
+          END;
+          INC(j)
+        END
+      ELSIF ~stop & (spec.commands.ends.count > 0) & (LEN(r.command) = 0) THEN
+        IF Find(spec.commands, token) >= 0 THEN r.command := token; Count(spec, token, least, most, many) ELSE code := Fail(issue, UnknownCommand, i, 0, "", "") END
+      ELSIF (r.positionals.ends.count >= most) & ~many THEN code := Fail(issue, UnexpectedArgument, i, 0, "", r.command); issue.absent := most = 0
+      ELSE AddText(r.positionals, token) END;
+      IF (code # Ok) & (code # HelpRequested) & (k >= 0) THEN
+        issue.expected := NumberAt(spec.kinds, k); issue.low := NumberAt(spec.lows, k); issue.high := NumberAt(spec.highs, k);
+        issue.scope := TextAt(spec.scopes, k)
+      END;
+      INC(i)
+    END;
+    IF (code = Ok) & (spec.commands.ends.count > 0) & (LEN(r.command) = 0) THEN
+      code := Fail(issue, UnknownCommand, count, 0, "", ""); issue.absent := TRUE
+    END;
+    IF (code = Ok) & (r.positionals.ends.count < least) THEN
+      code := Fail(issue, MissingArgument, count, 0, NameOf(spec, r.command, r.positionals.ends.count), r.command)
+    END;
+    IF code = UnknownCommand THEN issue.commands := Listed(spec.commands) END;
+    IF code = Ok THEN r.filled := TRUE; r.names := spec.names; r.kinds := spec.kinds; result := r END
+  END
+RETURN code END ParseList;
+
+(*! Do you want the arguments that the program was started with? CLI.Process.ParseProcess fetches them. This is for tests, or for
+    arguments from elsewhere. *)
+(** ParseList for the first `count` strings of an array. InvalidArgs if the array has fewer. *)
+PROCEDURE Parse*(spec: Spec; args: ARRAY OF STRING; count: INTEGER;
+                 VAR result: Result; VAR issue: Issue): INTEGER;
+VAR list: Arguments; i, code: INTEGER; blank: Issue;
+BEGIN
+  IF (count < 0) OR (count > LEN(args)) THEN issue := blank; code := Fail(issue, InvalidArgs, -1, -1, "", "")
+  ELSE FOR i := 0 TO count - 1 DO Append(list, args[i]) END; code := ParseList(spec, list, result, issue) END
+RETURN code END Parse;
+
+(* A name for the user, as the help shows it *)
+PROCEDURE Capital(name: STRING): STRING;
+VAR out: STRING; i, c: INTEGER;
+BEGIN
+  FOR i := 0 TO LEN(name) - 1 DO c := ORD(name[i]); IF (c >= 97) & (c <= 122) THEN DEC(c, 32) END; out := out + STR(CHR(c)) END
+RETURN out END Capital;
+
+(* Characters that move the cursor, colour the terminal, change the direction of writing or cannot be seen *)
+PROCEDURE IsUnsafe(c: INTEGER): BOOLEAN;
+RETURN (c < 32) OR (c >= 127) & (c < 160) OR (c = 61CH) OR (c >= 200EH) & (c <= 200FH) OR (c >= 2028H) & (c <= 202EH) OR
+       (c >= 2066H) & (c <= 2069H) OR (c = 0FEFFH) END IsUnsafe;
+
+(* The name of an unknown option comes from the user: not longer than a few lines, and \u202e for a character that is not safe *)
+PROCEDURE Shown(text: STRING): STRING;
+VAR out, digits: STRING; i, c, count: INTEGER;
+BEGIN
+  count := LEN(text); IF count > Longest THEN count := Longest END;
+  FOR i := 0 TO count - 1 DO
+    c := ORD(text[i]);
+    IF IsUnsafe(c) THEN ASSERT(T.Substr(T.FromIntBase(65536 + c, 16), 1, 4, digits)); out := out + ("\\u" + digits) ELSE out := out + STR(text[i]) END
+  END;
+  IF LEN(text) > count THEN out := out + "..." END
+RETURN out END Shown;
+
+(** What the user did wrong, in English, such as "the option --port needs a whole number from 1 to 65535". It has no capital and no
+    full stop, so that it can stand after "error: ". It is "" after Ok and HelpRequested.
+
+    It never shows a value, nor an argument that is no command, since either could be a password. The one thing that it repeats is the
+    name of an option that does not exist, because nobody could find the mistake without it. At most 200 characters of it, and those that
+    are not safe to print as \u202e. *)
+PROCEDURE Explain*(issue: Issue): STRING;
+VAR text, option: STRING;
+BEGIN
+  option := "--"; IF issue.short THEN option := "-" END; option := "the option " + option + Shown(issue.option);
+  IF issue.status = InvalidSpec THEN text := "this program has not described its options"
+  ELSIF issue.status = InvalidArgs THEN
+    IF (issue.index >= 0) & (issue.expected = TextExpected) THEN text := "argument " + T.FromInt(issue.index + 1) + " is not a text in UTF-8"
+    ELSIF issue.index >= 0 THEN text := "argument " + T.FromInt(issue.index + 1) + " cannot be read"
+    ELSE text := "the number of arguments is wrong" END
+  ELSIF issue.status = UnknownOption THEN
+    IF issue.expected = 0 THEN text := option + " does not exist"
+    ELSIF issue.command = "" THEN text := option + " belongs to the command " + issue.scope + " and has to come after it"
+    ELSE text := option + " belongs to the command " + issue.scope + ", not to " + issue.command END
+  ELSIF issue.status = Duplicate THEN text := option + " was given twice"
+  ELSIF issue.status = UnknownCommand THEN
+    IF issue.absent THEN text := "the command is missing" ELSE text := "argument " + T.FromInt(issue.index + 1) + " is not a command" END;
+    text := text + "; there are: " + issue.commands
+  ELSIF issue.status = MissingArgument THEN text := "the argument " + Capital(issue.option) + " is missing"
+  ELSIF issue.status = UnexpectedArgument THEN
+    text := "argument " + T.FromInt(issue.index + 1) + " is one too many";
+    IF issue.absent & (issue.command = "") THEN text := "this program takes no plain arguments; " + text
+    ELSIF issue.absent THEN text := "the command " + issue.command + " takes no plain arguments; " + text END
+  ELSIF (issue.status = InvalidValue) & (issue.expected = FlagExpected) THEN text := option + " takes no value"
+  ELSIF (issue.status = MissingValue) & (issue.expected = TextExpected) THEN
+    text := option + " needs a text; if that begins with a hyphen, write --" + issue.option + "=TEXT"
+  ELSIF (issue.status = MissingValue) OR (issue.status = InvalidValue) THEN
+    text := option + " needs a whole number";
+    IF issue.high < Highest THEN
+      IF issue.low > Lowest THEN text := text + " from " + T.FromInt(issue.low) + " to " + T.FromInt(issue.high)
+      ELSE text := text + " of at most " + T.FromInt(issue.high) END
+    ELSIF issue.low > Lowest THEN text := text + " of at least " + T.FromInt(issue.low) END
+  END
+RETURN text END Explain;
+
+(* ---- The result ---- *)
+
+(* A mistake in the program: say which, and trap. *)
+PROCEDURE Stop(text: STRING);
+BEGIN IF C.ErrorLine("CLI: " + text) = IO.Ok THEN END; ASSERT(FALSE)
+END Stop;
+
+(* The kind of an option of this name *)
+PROCEDURE KindOf(result: Result; name: STRING): INTEGER;
+VAR k: INTEGER;
+BEGIN
+  IF ~result.filled THEN Stop("the program asks for the option --" + name + " in a Result that was never filled") END;
+  k := Find(result.names, name);
+  IF k < 0 THEN Stop("the program asks for the option --" + name + ", but never declared it") END
+RETURN NumberAt(result.kinds, k) END KindOf;
+
+(** Whether the option was given. `name` is the long name, without hyphens. Traps if it was never declared. *)
+PROCEDURE Present*(result: Result; name: STRING): BOOLEAN;
+RETURN (KindOf(result, name) # 0) & (Find(result.given, name) >= 0) END Present;
+
+(** The number that was given for an option. FALSE if it was not given; then `value` is unchanged, so set your default before the call.
+    Traps if the option was never declared or has no number. *)
+PROCEDURE GetInt*(result: Result; name: STRING; VAR value: INTEGER): BOOLEAN;
+VAR i: INTEGER;
+BEGIN
+  IF KindOf(result, name) # IntegerExpected THEN
+    Stop("the program asks for a number of the option --" + name + ", which was declared without one")
+  END;
+  i := Find(result.integers, name);
+  IF i >= 0 THEN value := NumberAt(result.values, i) END
+RETURN i >= 0 END GetInt;
+
+(** The text that was given for an option. FALSE if it was not given; then `value` is unchanged, so set your default before the call.
+    Traps if the option was never declared or has no text. *)
+PROCEDURE GetText*(result: Result; name: STRING; VAR value: STRING): BOOLEAN;
+VAR i: INTEGER;
+BEGIN
+  IF KindOf(result, name) # TextExpected THEN
+    Stop("the program asks for a text of the option --" + name + ", which was declared without one")
+  END;
+  i := Find(result.texts, name);
+  IF i >= 0 THEN value := TextAt(result.contents, i) END
+RETURN i >= 0 END GetText;
+
+(** The plain argument at `index`, from 0, such as a file name, without the command. FALSE if there are not so many; then `value` is
+    unchanged. Traps if `result` was never filled. *)
+PROCEDURE Positional*(result: Result; index: INTEGER; VAR value: STRING): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  IF ~result.filled THEN Stop("the program asks for a plain argument in a Result that was never filled") END;
+  ok := (index >= 0) & (index < result.positionals.ends.count);
+  IF ok THEN value := TextAt(result.positionals, index) END
+RETURN ok END Positional;
+
+(** The command that was given, or "" if the program has none. Traps if `result` was never filled. *)
+PROCEDURE Selected*(result: Result): STRING;
+BEGIN IF ~result.filled THEN Stop("the program asks for the command in a Result that was never filled") END
+RETURN result.command END Selected;
+
+(* NAME, [NAME], NAME... or [NAME...] *)
+PROCEDURE Pattern(name: STRING; count: INTEGER): STRING;
+VAR s: STRING;
+BEGIN
+  s := Capital(name); IF count >= OneOrMore THEN s := s + "..." END;
+  IF (count = Optional) OR (count = AnyNumber) THEN s := "[" + s + "]" END
+RETURN s END Pattern;
+
+(** The help: how to call the program, its commands, plain arguments and options, each on a line. `program` is the name to show. *)
+PROCEDURE HelpText*(spec: Spec; program: STRING): STRING;
+VAR out, name, short, scope: STRING; i: INTEGER;
+BEGIN
+  out := "Usage: " + program;
+  IF spec.commands.ends.count > 0 THEN out := out + " <command>" END;
+  out := out + " [options]";
+  FOR i := 0 TO spec.arguments.ends.count - 1 DO
+    IF TextAt(spec.argumentScopes, i) = "" THEN out := out + (" " + Pattern(TextAt(spec.arguments, i), NumberAt(spec.counts, i))) END
+  END;
+  out := out + "\n";
+  IF spec.commands.ends.count > 0 THEN
+    out := out + "Commands:\n";
+    FOR i := 0 TO spec.commands.ends.count - 1 DO
+      out := out + ("  " + TextAt(spec.commands, i) + "  " + TextAt(spec.commandHelps, i) + "\n")
+    END
+  END;
+  IF spec.arguments.ends.count > 0 THEN
+    out := out + "Arguments:\n";
+    FOR i := 0 TO spec.arguments.ends.count - 1 DO
+      scope := TextAt(spec.argumentScopes, i); out := out + ("  " + Pattern(TextAt(spec.arguments, i), NumberAt(spec.counts, i)));
+      IF scope # "" THEN out := out + (" [" + scope + "]") END;
+      out := out + ("  " + TextAt(spec.argumentHelps, i) + "\n")
+    END
+  END;
+  out := out + "Options:\n";
+  FOR i := 0 TO spec.names.ends.count - 1 DO
+    name := TextAt(spec.names, i);
+    IF Find(spec.hidden, name) < 0 THEN
+      short := TextAt(spec.shorts, i); scope := TextAt(spec.scopes, i); out := out + ("  --" + name);
+      IF short # "" THEN out := out + (" (-" + short + ")") END;
+      IF NumberAt(spec.kinds, i) = IntegerExpected THEN out := out + " <integer>"
+      ELSIF NumberAt(spec.kinds, i) = TextExpected THEN out := out + " <text>" END;
+      IF scope # "" THEN out := out + (" [" + scope + "]") END;
+      out := out + ("  " + TextAt(spec.helps, i) + "\n")
+    END
+  END
+RETURN out + "  --help (-h)  Show help\n" END HelpText;
+
+(** The same as UTF-8 in your own array. `needed` is its number of bytes. NoSpace if the array is smaller; then it is
+    unchanged. InvalidSpec without `Init`; then `needed` is unchanged as well. *)
+PROCEDURE Help*(spec: Spec; program: STRING; VAR dst: ARRAY OF BYTE; VAR needed: INTEGER): INTEGER;
+VAR all: BYTES; i, status: INTEGER;
+BEGIN
+  IF ~spec.initialized THEN status := InvalidSpec
+  ELSE
+    all := T.Encode(HelpText(spec, program)); needed := LEN(all); status := NoSpace;
+    IF needed <= LEN(dst) THEN FOR i := 0 TO needed - 1 DO dst[i] := all[i] END; status := Ok END
+  END
+RETURN status END Help;
+END CLI.

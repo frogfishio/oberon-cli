@@ -1,0 +1,14 @@
+[package]
+name = "@oberon/cli"
+version = "1.0.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+description = "Parses commands and options that a program declares once, and writes the help text from the same declaration."
+keywords = ["oberon", "oberon-07z", "cli", "command-line", "arguments", "options", "parser", "help"]
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+files = ["src/**", "README.md", "LIMITS.md", "CHANGELOG.md", "LICENSE"]
+
+[dependencies]
+"@oberon/stdlib" = "^1.0.0"

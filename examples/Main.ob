@@ -1,0 +1,50 @@
+MODULE Main;
+IMPORT CLI, P := CLI.Process, Process, Text, IO, C := IO.Console;
+
+PROCEDURE main(): INTEGER;
+VAR spec: CLI.Spec; parsed: CLI.Result; issue: CLI.Issue;
+    cmd, argument, root, verbose, quiet: STRING;
+    port, status, code, i, ignored: INTEGER;
+BEGIN
+  CLI.Init(spec);
+  ASSERT(CLI.Flag(spec, "verbose", "v", "Show progress") = CLI.Ok);
+  ASSERT(CLI.Flag(spec, "quiet", "q", "Suppress progress") = CLI.Ok);
+  ASSERT(CLI.Command(spec, "serve", "Serve requests") = CLI.Ok);
+  ASSERT(CLI.Command(spec, "inspect", "Inspect inputs") = CLI.Ok);
+  ASSERT(CLI.Scope(spec, "serve") = CLI.Ok);
+  ASSERT(CLI.Integer(spec, "port", "p", 1, 65535, "Listen port") = CLI.Ok);
+  ASSERT(CLI.Text(spec, "root", "r", "Folder to serve") = CLI.Ok);
+  ASSERT(CLI.Integer(spec, "secret", "", 1, 9, "Private setting") = CLI.Ok);
+  ASSERT(CLI.Hide(spec, "secret") = CLI.Ok);
+  ASSERT(CLI.Scope(spec, "") = CLI.Ok);
+  ASSERT(CLI.Argument(spec, "file", CLI.AnyNumber, "What to look at") = CLI.Ok);
+  IF Process.ArgumentCount() = 0 THEN status := CLI.HelpRequested
+  ELSE status := P.ParseProcess(spec, parsed, issue) END;
+  code := 0;
+  IF status = CLI.HelpRequested THEN
+    IF C.Print(CLI.HelpText(spec, "demo")) # IO.Ok THEN code := 2 END
+  ELSIF status # CLI.Ok THEN
+    ignored := C.ErrorLine("demo: " + CLI.Explain(issue) + "; try --help");
+    code := 2
+  ELSE
+    cmd := CLI.Selected(parsed); verbose := "0"; quiet := "0";
+    IF CLI.Present(parsed, "verbose") THEN verbose := "1" END;
+    IF CLI.Present(parsed, "quiet") THEN quiet := "1" END;
+    IF cmd = "serve" THEN
+      port := 8080; IF ~CLI.GetInt(parsed, "port", port) THEN port := 8080 END;
+      root := "."; IF ~CLI.GetText(parsed, "root", root) THEN root := "." END;
+      ignored := C.PrintLine("command=" + cmd + " port=" + Text.FromInt(port) + " root=" + root +
+        " verbose=" + verbose + " quiet=" + quiet)
+    ELSE
+      ignored := C.PrintLine("command=" + cmd + " verbose=" + verbose + " quiet=" + quiet)
+    END;
+    IF ignored # IO.Ok THEN code := 2 END;
+    i := 0;
+    WHILE CLI.Positional(parsed, i, argument) DO
+      ignored := C.PrintLine("arg=" + argument);
+      IF ignored # IO.Ok THEN code := 2 END; INC(i)
+    END
+  END;
+  RETURN code
+END main;
+END Main.

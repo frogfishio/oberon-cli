@@ -1,0 +1,28 @@
+MODULE Main;
+(* Mistakes that a program can make with CLI, one for each number. Every one has to end the program, and 0 is none. *)
+IMPORT CLI, Process, Text;
+
+PROCEDURE main(): INTEGER;
+VAR spec: CLI.Spec; result, empty: CLI.Result; issue: CLI.Issue; args: ARRAY 4 OF STRING; text: STRING; n, at, value: INTEGER; found: BOOLEAN;
+BEGIN
+  ASSERT(Process.Argument(0, text) = Process.Ok); ASSERT(Text.ParseInt(text, n, at) = 0);
+  CLI.Init(spec); ASSERT(CLI.Flag(spec, "loud", "l", "") = CLI.Ok); ASSERT(CLI.Integer(spec, "port", "p", 1, 9, "") = CLI.Ok);
+  ASSERT(CLI.Text(spec, "file", "f", "") = CLI.Ok); ASSERT(CLI.Argument(spec, "name", CLI.One, "") = CLI.Ok); args[0] := "-l"; args[1] := "-p5"; args[2] := "-fx"; args[3] := "plain";
+  ASSERT(CLI.Parse(spec, args, 4, result, issue) = CLI.Ok);
+  CASE n OF
+    0: found := CLI.Present(result, "loud") & CLI.GetInt(result, "port", value) & CLI.GetText(result, "file", text) & CLI.Positional(result, 0, text)
+  | 1: found := CLI.Present(result, "lout")
+  | 2: found := CLI.GetInt(result, "prot", value)
+  | 3: found := CLI.GetText(result, "flie", text)
+  | 4: found := CLI.GetInt(result, "loud", value)
+  | 5: found := CLI.GetInt(result, "file", value)
+  | 6: found := CLI.GetText(result, "loud", text)
+  | 7: found := CLI.GetText(result, "port", text)
+  | 8: found := CLI.Present(empty, "loud")
+  | 9: found := CLI.Positional(empty, 0, text)
+  | 10: found := CLI.Selected(empty) = ""
+  END;
+  ASSERT(found)
+RETURN 0
+END main;
+END Main.

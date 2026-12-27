@@ -1,0 +1,224 @@
+MODULE Main;
+IMPORT CLI, Text;
+
+CONST Low = -9223372036854775807 - 1; High = 9223372036854775807;
+
+PROCEDURE Line(data: ARRAY OF BYTE; VAR at: INTEGER; text: STRING);
+VAR i: INTEGER;
+BEGIN
+  FOR i := 0 TO LEN(text)-1 DO ASSERT(data[at] = ORD(text[i])); INC(at) END;
+  ASSERT(data[at] = 10); INC(at)
+END Line;
+
+(* Nothing has a length of its own: arguments, their characters, options, commands and the help. *)
+PROCEDURE Many;
+VAR spec, copy: CLI.Spec; list: CLI.Arguments; result, before: CLI.Result; issue: CLI.Issue; i, value: INTEGER;
+    long, text: STRING; none: ARRAY 1 OF BYTE; args: ARRAY 1 OF STRING;
+BEGIN
+  CLI.Init(spec); ASSERT(Text.Repeat("é", 100000, long));
+  FOR i := 0 TO 299 DO
+    ASSERT(CLI.Command(spec, "c" + Text.FromInt(i), "one") = CLI.Ok); ASSERT(CLI.Scope(spec, "c" + Text.FromInt(i)) = CLI.Ok);
+    ASSERT(CLI.Integer(spec, "n" + Text.FromInt(i), "", -i, i, "") = CLI.Ok)
+  END;
+  ASSERT(CLI.Scope(spec, "") = CLI.Ok); ASSERT(CLI.Flag(spec, "last", "l", long) = CLI.Ok); ASSERT(CLI.Argument(spec, "file", CLI.OneOrMore, "") = CLI.Ok); copy := spec;
+  ASSERT(CLI.Command(spec, "c299", "") = CLI.InvalidSpec); ASSERT(CLI.Integer(spec, "n0", "", 0, 0, "") = CLI.InvalidSpec);
+  ASSERT(CLI.Flag(copy, "more", "", "") = CLI.Ok);                  (* a copy goes its own way *)
+  CLI.Append(list, "c299"); CLI.Append(list, "--n299"); CLI.Append(list, "-299"); CLI.Append(list, "-lll"); CLI.Append(list, "--last");
+  FOR i := 0 TO 4999 DO CLI.Append(list, "file" + Text.FromInt(i) + ".txt") END; CLI.Append(list, long); CLI.Append(list, "");
+  ASSERT(CLI.ParseList(spec, list, result, issue) = CLI.Ok); ASSERT(CLI.Selected(result) = "c299");
+  ASSERT(CLI.GetInt(result, "n299", value) & (value = -299)); ASSERT(CLI.Present(result, "last") & ~CLI.Present(result, "n298"));
+  value := 7; ASSERT(~CLI.GetInt(result, "n298", value) & (value = 7));
+  FOR i := 0 TO 4999 DO ASSERT(CLI.Positional(result, i, text)); ASSERT(text = "file" + Text.FromInt(i) + ".txt") END;
+  ASSERT(CLI.Positional(result, 5000, text) & (text = long)); ASSERT(CLI.Positional(result, 5001, text) & (text = ""));
+  ASSERT(~CLI.Positional(result, 5002, text)); ASSERT(~CLI.Positional(result, -1, text));
+  before := result; CLI.Append(list, "--more"); ASSERT(CLI.ParseList(spec, list, result, issue) = CLI.UnknownOption);
+  ASSERT((issue.index = 5007) & (issue.option = "more")); ASSERT(CLI.ParseList(copy, list, result, issue) = CLI.Ok);
+  ASSERT(CLI.Present(result, "more") & ~CLI.Present(before, "n298"));
+  text := CLI.HelpText(spec, "demo"); ASSERT(LEN(text) > 100000); ASSERT(Text.EndsWith(text, long + "\n  --help (-h)  Show help\n"));
+  ASSERT(CLI.Help(spec, long, none, value) = CLI.NoSpace); ASSERT(value > 400000);
+  ASSERT(CLI.Parse(spec, args, 2, result, issue) = CLI.InvalidArgs); ASSERT((issue.index = -1) & (issue.status = CLI.InvalidArgs))
+END Many;
+
+(* Options with a text. The values are told apart from numbers and from each other, and a forgotten one is noticed. *)
+PROCEDURE Texts;
+VAR spec: CLI.Spec; list, none: CLI.Arguments; result, before: CLI.Result; issue: CLI.Issue; text, long: STRING; value: INTEGER;
+
+  PROCEDURE Wrong(first, second: STRING; status, index: INTEGER; sentence: STRING);
+  VAR args: CLI.Arguments;
+  BEGIN
+    CLI.Append(args, first); IF second # "none" THEN CLI.Append(args, second) END; before := result;
+    ASSERT(CLI.ParseList(spec, args, result, issue) = status);
+    ASSERT((issue.status = status) & (issue.index = index) & (issue.option = "log") & (issue.expected = CLI.TextExpected));
+    ASSERT(CLI.Explain(issue) = sentence); ASSERT(CLI.GetText(result, "log", text) & (text = "a=b"))
+  END Wrong;
+
+BEGIN
+  CLI.Init(spec); ASSERT(CLI.Text(spec, "log", "l", "Where to write") = CLI.Ok); ASSERT(CLI.Text(spec, "to", "", "Receiver") = CLI.Ok);
+  ASSERT(CLI.Integer(spec, "size", "s", 0, 9, "") = CLI.Ok); ASSERT(CLI.Text(spec, "log", "", "") = CLI.InvalidSpec);
+  ASSERT(CLI.Argument(spec, "log", CLI.Optional, "") = CLI.Ok);
+  ASSERT(CLI.HelpText(spec, "p") = "Usage: p [options] [LOG]\nArguments:\n  [LOG]  \nOptions:\n  --log (-l) <text>  Where to write\n  --to <text>  Receiver\n  --size (-s) <integer>  \n  --help (-h)  Show help\n");
+  CLI.Append(list, "--log=a=b"); CLI.Append(list, "--size"); CLI.Append(list, "3"); CLI.Append(list, "--to"); CLI.Append(list, "-"); CLI.Append(list, "x");
+  ASSERT(CLI.ParseList(spec, list, result, issue) = CLI.Ok); ASSERT(CLI.GetText(result, "log", text) & (text = "a=b"));
+  ASSERT(CLI.GetText(result, "to", text) & (text = "-")); ASSERT(CLI.GetInt(result, "size", value) & (value = 3));
+  ASSERT(CLI.Present(result, "to") & CLI.Positional(result, 0, text) & (text = "x") & ~CLI.Positional(result, 1, text));
+  Wrong("--log", "none", CLI.MissingValue, 0, "the option --log needs a text; if that begins with a hyphen, write --log=TEXT");
+  Wrong("--log", "--size", CLI.MissingValue, 0, "the option --log needs a text; if that begins with a hyphen, write --log=TEXT");
+  Wrong("-l", "--", CLI.MissingValue, 0, "the option --log needs a text; if that begins with a hyphen, write --log=TEXT");
+  Wrong("-lx", "--log=y", CLI.Duplicate, 1, "the option --log was given twice");
+
+  ASSERT(Text.Repeat("é ", 50000, long)); list := none; CLI.Append(list, "-l" + long); CLI.Append(list, "--to=");
+  ASSERT(CLI.ParseList(spec, list, result, issue) = CLI.Ok); ASSERT(CLI.GetText(result, "log", text) & (text = long)); ASSERT(CLI.GetText(result, "to", text) & (text = ""));
+  list := none; CLI.Append(list, "--log=-x"); ASSERT(CLI.ParseList(spec, list, result, issue) = CLI.Ok); ASSERT(CLI.GetText(result, "log", text) & (text = "-x"));
+  text := "as before"; ASSERT(~CLI.GetText(result, "to", text) & (text = "as before") & ~CLI.Present(result, "to"))
+END Texts;
+
+(* The sentences for the user. No value is in any of them. *)
+PROCEDURE Sentences;
+VAR spec, bare, unset: CLI.Spec; issue, blank: CLI.Issue; result: CLI.Result; args: ARRAY 1 OF STRING; long: STRING;
+
+  PROCEDURE Say(one, two, sentence: STRING);
+  VAR list: CLI.Arguments; status: INTEGER;
+  BEGIN
+    IF one # "" THEN CLI.Append(list, one) END; IF two # "" THEN CLI.Append(list, two) END;
+    status := CLI.ParseList(spec, list, result, issue); ASSERT((status # CLI.Ok) & (CLI.Explain(issue) = sentence)); ASSERT(~Text.Contains(CLI.Explain(issue), "secret"))
+  END Say;
+
+BEGIN
+  ASSERT(CLI.Explain(blank) = ""); ASSERT(CLI.Parse(unset, args, 0, result, issue) = CLI.InvalidSpec); ASSERT(CLI.Explain(issue) = "this program has not described its options");
+  CLI.Init(bare); args[0] := "--help"; ASSERT(CLI.Parse(bare, args, 1, result, issue) = CLI.HelpRequested); ASSERT(CLI.Explain(issue) = "");
+  ASSERT(CLI.Parse(bare, args, 2, result, issue) = CLI.InvalidArgs); ASSERT(CLI.Explain(issue) = "the number of arguments is wrong");
+  issue.index := 2; ASSERT(CLI.Explain(issue) = "argument 3 cannot be read");
+  issue.expected := CLI.TextExpected; ASSERT(CLI.Explain(issue) = "argument 3 is not a text in UTF-8");
+  CLI.Init(spec); ASSERT(CLI.Flag(spec, "loud", "l", "") = CLI.Ok); ASSERT(CLI.Integer(spec, "any", "", Low, High, "") = CLI.Ok);
+  ASSERT(CLI.Integer(spec, "least", "", 1, High, "") = CLI.Ok); ASSERT(CLI.Integer(spec, "most", "", Low, -5, "") = CLI.Ok);
+  Say("--any=secret", "", "the option --any needs a whole number"); Say("--least=0", "", "the option --least needs a whole number of at least 1");
+  Say("--most=secret", "", "the option --most needs a whole number of at most -5"); Say("--loud=secret", "", "the option --loud takes no value");
+  Say("--oud=secret", "", "the option --oud does not exist"); Say("-lx", "", "the option -x does not exist");
+  Say("--a\u{1B}[31m\n\u{9B}b", "", "the option --a\\u001b[31m\\u000a\\u009bb does not exist");
+  Say("--\u{61C}\u{200D}\u{200E}\u{200F}\u{2027}\u{2028}\u{202E}\u{202F}\u{2065}\u{2066}\u{2069}\u{206A}\u{FEFF}é", "",
+    "the option --\\u061c\u{200D}\\u200e\\u200f\u{2027}\\u2028\\u202e\u{202F}\u{2065}\\u2066\\u2069\u{206A}\\ufeffé does not exist");
+  ASSERT(Text.Repeat("x", 200, long)); Say("--" + long, "", "the option --" + long + " does not exist"); Say("--" + long + "yz", "", "the option --" + long + "... does not exist");
+  Say("--help=secret", "", "the option --help takes no value"); ASSERT((issue.status = CLI.InvalidValue) & (issue.option = "help") & (issue.index = 0) & (issue.offset = 6));
+  Say("-l", "secret", "this program takes no plain arguments; argument 2 is one too many"); ASSERT((issue.status = CLI.UnexpectedArgument) & (issue.index = 1));
+  ASSERT(CLI.Command(spec, "serve", "") = CLI.Ok); ASSERT(CLI.Command(spec, "stop", "") = CLI.Ok); ASSERT(CLI.Scope(spec, "serve") = CLI.Ok);
+  ASSERT(CLI.Integer(spec, "port", "p", 1, 65535, "") = CLI.Ok);
+  Say("", "", "the command is missing; there are: serve, stop"); Say("-l", "secret", "argument 2 is not a command; there are: serve, stop");
+  Say("--port=80", "serve", "the option --port belongs to the command serve and has to come after it");
+  Say("stop", "-p80", "the option --port belongs to the command serve, not to stop");
+  Say("serve", "-psecret", "the option --port needs a whole number from 1 to 65535"); Say("serve", "-p", "the option --port needs a whole number from 1 to 65535")
+END Sentences;
+
+(* Plain arguments: how many there may be, what stands in the help, and which declarations contradict themselves. *)
+PROCEDURE Plain;
+VAR spec, one: CLI.Spec; result: CLI.Result; issue: CLI.Issue; text: STRING; i: INTEGER;
+
+  (* `words`: each ends with a space *)
+  PROCEDURE Try(spec: CLI.Spec; words: STRING; status: INTEGER; sentence: STRING);
+  VAR list: CLI.Arguments; word: STRING; k: INTEGER;
+  BEGIN
+    FOR k := 0 TO LEN(words) - 1 DO IF words[k] = " " THEN CLI.Append(list, word); word := "" ELSE word := word + STR(words[k]) END END;
+    ASSERT(CLI.ParseList(spec, list, result, issue) = status); ASSERT(CLI.Explain(issue) = sentence)
+  END Try;
+
+BEGIN
+  ASSERT(CLI.Argument(one, "file", CLI.One, "") = CLI.InvalidSpec);                    (* no Init *)
+  CLI.Init(one); ASSERT(CLI.Argument(one, "File", CLI.One, "") = CLI.InvalidSpec); ASSERT(CLI.Argument(one, "", CLI.One, "") = CLI.InvalidSpec);
+  ASSERT((CLI.Argument(one, "a", CLI.One - 1, "") = CLI.InvalidSpec) & (CLI.Argument(one, "a", CLI.AnyNumber + 1, "") = CLI.InvalidSpec));
+  ASSERT(CLI.Flag(one, "file", "f", "") = CLI.Ok); ASSERT(CLI.Argument(one, "file", CLI.One, "What to read") = CLI.Ok);
+  ASSERT(CLI.Argument(one, "file", CLI.One, "") = CLI.InvalidSpec); ASSERT(CLI.Argument(one, "to-2", CLI.One, "Where to") = CLI.Ok); spec := one;
+  Try(one, "", CLI.MissingArgument, "the argument FILE is missing"); ASSERT((issue.option = "file") & (issue.index = 0));
+  Try(one, "a -f ", CLI.MissingArgument, "the argument TO-2 is missing"); ASSERT((issue.option = "to-2") & (issue.index = 2));
+  Try(one, "a b ", CLI.Ok, ""); Try(one, "-- -a -b ", CLI.Ok, ""); ASSERT(CLI.Positional(result, 1, text) & (text = "-b"));
+  Try(one, "a -f b secret ", CLI.UnexpectedArgument, "argument 4 is one too many"); ASSERT((issue.index = 3) & (issue.option = "") & CLI.Positional(result, 1, text) & (text = "-b"));
+  Try(one, "-- a b secret ", CLI.UnexpectedArgument, "argument 4 is one too many"); Try(one, "a b c --help ", CLI.UnexpectedArgument, "argument 3 is one too many");
+  Try(one, "--help ", CLI.HelpRequested, "");
+  ASSERT(CLI.Argument(spec, "size", CLI.Optional, "") = CLI.Ok); ASSERT(CLI.Argument(spec, "x", CLI.One, "") = CLI.InvalidSpec); ASSERT(CLI.Argument(spec, "x", CLI.OneOrMore, "") = CLI.InvalidSpec);
+  Try(spec, "a b ", CLI.Ok, ""); Try(spec, "a b c ", CLI.Ok, ""); Try(spec, "a b c d ", CLI.UnexpectedArgument, "argument 4 is one too many");
+  ASSERT(CLI.Argument(spec, "word", CLI.AnyNumber, "The rest") = CLI.Ok); Try(spec, "a b c d e f ", CLI.Ok, "");
+  FOR i := CLI.One TO CLI.AnyNumber DO ASSERT(CLI.Argument(spec, "x", i, "") = CLI.InvalidSpec) END;
+  ASSERT(CLI.HelpText(spec, "p") = "Usage: p [options] FILE TO-2 [SIZE] [WORD...]\nArguments:\n  FILE  What to read\n  TO-2  Where to\n  [SIZE]  \n  [WORD...]  The rest\nOptions:\n  --file (-f)  \n  --help (-h)  Show help\n");
+
+  CLI.Init(spec); ASSERT(CLI.Command(spec, "show", "") = CLI.Ok); ASSERT(CLI.Command(spec, "copy", "") = CLI.Ok); ASSERT(CLI.Command(spec, "stop", "") = CLI.Ok);
+  ASSERT(CLI.Scope(spec, "show") = CLI.Ok); ASSERT(CLI.Argument(spec, "file", CLI.OneOrMore, "What to show") = CLI.Ok);
+  ASSERT(CLI.Scope(spec, "copy") = CLI.Ok); ASSERT(CLI.Argument(spec, "file", CLI.One, "") = CLI.Ok); ASSERT(CLI.Argument(spec, "to", CLI.Optional, "") = CLI.Ok);
+  Try(spec, "show ", CLI.MissingArgument, "the argument FILE is missing"); Try(spec, "show a b c ", CLI.Ok, "");
+  Try(spec, "copy ", CLI.MissingArgument, "the argument FILE is missing"); Try(spec, "copy a b c ", CLI.UnexpectedArgument, "argument 4 is one too many");
+  Try(spec, "stop secret ", CLI.UnexpectedArgument, "the command stop takes no plain arguments; argument 2 is one too many"); ASSERT(issue.command = "stop");
+  Try(spec, "stop ", CLI.Ok, ""); ASSERT(Text.Contains(CLI.HelpText(spec, "p"), "[options]\nCommands:")); ASSERT(Text.Contains(CLI.HelpText(spec, "p"), "\n  FILE... [show]  What to show\n"));
+  ASSERT(CLI.Scope(spec, "") = CLI.Ok); ASSERT(CLI.Argument(spec, "all", CLI.Optional, "") = CLI.InvalidSpec);          (* after FILE... of show *)
+  ASSERT(CLI.Scope(spec, "stop") = CLI.Ok); ASSERT(CLI.Argument(spec, "all", CLI.Optional, "") = CLI.Ok); Try(spec, "stop now ", CLI.Ok, "")
+END Plain;
+
+PROCEDURE main(): INTEGER;
+VAR spec, ranges: CLI.Spec; result: CLI.Result; issue: CLI.Issue;
+    args: ARRAY 8 OF STRING; bytes: ARRAY 284 OF BYTE; short: ARRAY 283 OF BYTE;
+    value, status, needed, i, at: INTEGER; text, long: STRING;
+BEGIN
+  CLI.Init(spec);
+  ASSERT(CLI.Flag(spec, "verbose", "v", "Show progress") = CLI.Ok);
+  ASSERT(CLI.Flag(spec, "quiet", "q", "Suppress progress") = CLI.Ok);
+  ASSERT(CLI.Command(spec, "serve", "Serve requests") = CLI.Ok);
+  ASSERT(CLI.Command(spec, "inspect", "Inspect inputs") = CLI.Ok);
+  ASSERT(CLI.Scope(spec, "serve") = CLI.Ok);
+  ASSERT(CLI.Integer(spec, "port", "p", 1, 65535, "Listen port") = CLI.Ok);
+  ASSERT(CLI.Integer(spec, "secret", "", 1, 9, "Private setting") = CLI.Ok);
+  ASSERT(CLI.Hide(spec, "secret") = CLI.Ok);
+  ASSERT(CLI.Scope(spec, "") = CLI.Ok);
+  ASSERT(CLI.Argument(spec, "file", CLI.AnyNumber, "What to show") = CLI.Ok);
+  ASSERT(CLI.Flag(spec, "verbose", "w", "duplicate") = CLI.InvalidSpec);
+  ASSERT(CLI.Flag(spec, "more", "v", "duplicate") = CLI.InvalidSpec);
+  ASSERT(CLI.Flag(spec, "help", "x", "reserved") = CLI.InvalidSpec);
+  ASSERT(CLI.Scope(spec, "missing") = CLI.InvalidSpec);
+  args[0] := "serve"; args[1] := "-vq"; args[2] := "-p8080"; args[3] := "--"; args[4] := "-file"; args[5] := "é"; args[6] := "";
+  ASSERT(CLI.Parse(spec, args, 7, result, issue) = CLI.Ok);
+  ASSERT((CLI.Selected(result) = "serve") & CLI.Present(result, "verbose") & CLI.Present(result, "quiet"));
+  ASSERT(CLI.GetInt(result, "port", value) & (value = 8080));
+  args[4] := "overwritten"; ASSERT(CLI.Positional(result, 0, text) & (text = "-file"));
+  ASSERT(CLI.Positional(result, 1, text) & (text = "é"));
+  ASSERT(CLI.Positional(result, 2, text) & (text = ""));
+  text := "preserved"; ASSERT(~CLI.Positional(result, 3, text) & (text = "preserved"));
+  args[0] := "serve"; args[1] := "--port=65536";
+  ASSERT(CLI.Parse(spec, args, 2, result, issue) = CLI.InvalidValue);
+  ASSERT((issue.index = 1) & (issue.offset = 12) & (issue.option = "port") & (issue.expected = CLI.IntegerExpected));
+  ASSERT(CLI.GetInt(result, "port", value) & (value = 8080));  (* the earlier result *)
+  args[1] := "--port=1"; args[2] := "--port=2";
+  ASSERT(CLI.Parse(spec, args, 3, result, issue) = CLI.Duplicate);
+  ASSERT((issue.index = 2) & (issue.offset = 2) & (issue.option = "port"));
+  args[1] := "--por"; ASSERT(CLI.Parse(spec, args, 2, result, issue) = CLI.UnknownOption);
+  ASSERT((issue.index = 1) & (issue.offset = 2) & (issue.option = "por"));
+  args[1] := "-vp"; ASSERT(CLI.Parse(spec, args, 2, result, issue) = CLI.MissingValue);
+  ASSERT((issue.index = 1) & (issue.offset = 2) & (issue.option = "port"));
+  args[1] := "--secret=987654"; ASSERT(CLI.Parse(spec, args, 2, result, issue) = CLI.InvalidValue);
+  ASSERT((issue.index = 1) & (issue.offset = 15) & (issue.option = "secret"));
+  args[0] := "inspect"; args[1] := "--port=1"; ASSERT(CLI.Parse(spec, args, 2, result, issue) = CLI.UnknownOption);
+  ASSERT((issue.index = 1) & (issue.offset = 2) & (issue.command = "inspect"));
+  args[0] := "serve"; args[1] := "-p"; args[2] := "-1";
+  ASSERT(CLI.Parse(spec, args, 3, result, issue) = CLI.InvalidValue);
+  ASSERT((issue.index = 2) & (issue.offset = 2) & (issue.option = "port"));
+  args[1] := "--port="; ASSERT(CLI.Parse(spec, args, 2, result, issue) = CLI.InvalidValue);
+  ASSERT((issue.index = 1) & (issue.offset = 7));
+  args[1] := "--port"; ASSERT(Text.Repeat("0", 300, long)); args[2] := long + "8";
+  ASSERT(CLI.Parse(spec, args, 3, result, issue) = CLI.Ok); ASSERT(CLI.GetInt(result, "port", value) & (value = 8));
+  args[2] := long + "x"; ASSERT(CLI.Parse(spec, args, 3, result, issue) = CLI.InvalidValue);
+  ASSERT((issue.index = 2) & (issue.offset = 300) & (issue.option = "port") & (issue.expected = CLI.IntegerExpected));
+  args[0] := "--help"; ASSERT(CLI.Parse(spec, args, 1, result, issue) = CLI.HelpRequested);
+  FOR i := 0 TO 282 DO short[i] := 77 END;
+  needed := 0; ASSERT(CLI.Help(spec, "demo", short, needed) = CLI.NoSpace);
+  ASSERT(needed = 284); FOR i := 0 TO 282 DO ASSERT(short[i] = 77) END;
+  ASSERT(CLI.Help(spec, "demo", bytes, needed) = CLI.Ok); ASSERT(needed = 284); at := 0;
+  Line(bytes, at, "Usage: demo <command> [options] [FILE...]"); Line(bytes, at, "Commands:");
+  Line(bytes, at, "  serve  Serve requests"); Line(bytes, at, "  inspect  Inspect inputs"); Line(bytes, at, "Arguments:");
+  Line(bytes, at, "  [FILE...]  What to show"); Line(bytes, at, "Options:");
+  Line(bytes, at, "  --verbose (-v)  Show progress"); Line(bytes, at, "  --quiet (-q)  Suppress progress");
+  Line(bytes, at, "  --port (-p) <integer> [serve]  Listen port"); Line(bytes, at, "  --help (-h)  Show help");
+  ASSERT(at = needed);
+  CLI.Init(ranges); ASSERT(CLI.Integer(ranges, "number", "n", (-9223372036854775807-1), 9223372036854775807, "number") = CLI.Ok);
+  args[0] := "--number=-9223372036854775808"; ASSERT(CLI.Parse(ranges, args, 1, result, issue) = CLI.Ok);
+  ASSERT(CLI.GetInt(result, "number", value) & (value = (-9223372036854775807-1)));
+  args[0] := "--number=9223372036854775807"; ASSERT(CLI.Parse(ranges, args, 1, result, issue) = CLI.Ok);
+  ASSERT(CLI.GetInt(result, "number", value) & (value = 9223372036854775807));
+  args[0] := "--number=9223372036854775808"; ASSERT(CLI.Parse(ranges, args, 1, result, issue) = CLI.InvalidValue);
+  ASSERT(CLI.GetInt(result, "number", value) & (value = 9223372036854775807));
+  Many; Texts; Sentences; Plain
+RETURN 0 END main;
+END Main.

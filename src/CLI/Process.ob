@@ -1,0 +1,22 @@
+(** The arguments that the program was started with, for CLI. It stands apart so that CLI itself does not touch the process. *)
+MODULE CLI.Process;
+IMPORT CLI, P := Process;
+
+(** Read the arguments of this program as CLI.ParseList does; the first one after the name of the program has index 0. CLI.InvalidArgs if one
+    cannot be read; `issue.index` says which, and `issue.expected` is CLI.TextExpected if it is not UTF-8.
+    A shell writes the names of all files for *.txt. How many fit is the limit of the system, not of this library. *)
+PROCEDURE ParseProcess*(spec: CLI.Spec; VAR result: CLI.Result; VAR issue: CLI.Issue): INTEGER;
+VAR args: CLI.Arguments; blank: CLI.Issue; text: STRING; i, count, answer, status: INTEGER;
+BEGIN
+  count := P.ArgumentCount(); i := 0; status := CLI.Ok;
+  WHILE (i < count) & (status = CLI.Ok) DO
+    answer := P.Argument(i, text);
+    IF answer = P.Ok THEN CLI.Append(args, text); INC(i)
+    ELSE
+      status := CLI.InvalidArgs; issue := blank; issue.status := status; issue.index := i; issue.offset := -1;
+      IF answer = P.Unrepresentable THEN issue.expected := CLI.TextExpected END
+    END
+  END;
+  IF status = CLI.Ok THEN status := CLI.ParseList(spec, args, result, issue) END
+RETURN status END ParseProcess;
+END CLI.Process.
