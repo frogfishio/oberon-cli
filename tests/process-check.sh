@@ -44,7 +44,7 @@ run noargs
 [ "$(cat "$work/noargs.status")" = 0 ]
 cmp "$work/help.out" "$work/noargs.out"
 [ ! -s "$work/noargs.err" ]
-for label in range duplicate unknown missing hidden scope negative empty overlong longpos; do
+for label in range duplicate unknown missing hidden scope negative empty overlong; do
   case "$label" in
     range) run "$label" serve --port=65536; expected='error argument=1 offset=12 option=port' ;;
     duplicate) run "$label" serve --port=1 --port=2; expected='error argument=2 offset=2 option=port' ;;
@@ -54,13 +54,29 @@ for label in range duplicate unknown missing hidden scope negative empty overlon
     scope) run "$label" inspect --port=1; expected='error argument=1 offset=2 option=port' ;;
     negative) run "$label" serve -p -1; expected='error argument=2 offset=2 option=port' ;;
     empty) run "$label" serve --port=; expected='error argument=1 offset=7 option=port' ;;
-    overlong) token=$(printf '%0257d' 0); run "$label" serve -p "$token"; expected='error argument=2 offset=256 option=port' ;;
-    longpos) token=$(printf '%0257d' 0); run "$label" inspect -- "$token"; expected='error argument=2 offset=256 option=' ;;
+    overlong) token=$(printf '%0257d' 0); run "$label" serve -p "$token"; expected='error argument=2 offset=257 option=port' ;;
   esac
   [ "$(cat "$work/$label.status")" = 2 ]
   [ ! -s "$work/$label.out" ]
   printf '%s\n' "$expected" >"$work/$label.expected"
   cmp "$work/$label.expected" "$work/$label.err"
 done
+token=$(printf '%0257d' 0)
+run longpos inspect -- "$token"
+[ "$(cat "$work/longpos.status")" = 0 ]
+printf 'command=inspect verbose=0 quiet=0\narg=%s\n' "$token" >"$work/longpos.expected"
+cmp "$work/longpos.expected" "$work/longpos.out"
+[ ! -s "$work/longpos.err" ]
+set -- inspect --
+i=1
+while [ "$i" -le 63 ]; do
+  set -- "$@" "arg$i"
+  i=$((i + 1))
+done
+run many "$@"
+[ "$(cat "$work/many.status")" = 0 ]
+[ "$(wc -l <"$work/many.out")" = 64 ]
+grep -Fx 'arg=arg63' "$work/many.out" >/dev/null
+[ ! -s "$work/many.err" ]
 if grep -F '987654' "$work/hidden.err" >/dev/null; then exit 1; fi
 printf '%s\n' 'CLI process vectors passed'

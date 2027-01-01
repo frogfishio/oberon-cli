@@ -1,29 +1,162 @@
 {
   "format": "oberon.bar/1",
   "promises": [
-    { "id": "PARSE", "statement": "Reads commands, flags, bounded numbers and positional values, and keeps them after the arguments change.",
-      "clients": ["self", "process"], "faults": ["grouped"] },
-    { "id": "ERROR", "statement": "Names the argument, offset and option of the first mistake, and leaves an earlier result as it was.",
-      "clients": ["self", "process"], "faults": ["missing-value", "rollback", "offset"] },
-    { "id": "HELP", "statement": "Generates help from the same description, without the hidden options, whole or not at all.",
-      "clients": ["self", "process"], "faults": ["hidden"] }
+    {
+      "id": "PARSE",
+      "statement": "Reads commands, flags, integers and positional values, and keeps them after the arguments change.",
+      "clients": [
+        "self",
+        "process"
+      ],
+      "faults": [
+        "grouped"
+      ]
+    },
+    {
+      "id": "ERROR",
+      "statement": "Names the argument, offset and option of the first mistake, and leaves an earlier result as it was.",
+      "clients": [
+        "self",
+        "process"
+      ],
+      "faults": [
+        "rollback",
+        "offset"
+      ]
+    },
+    {
+      "id": "HELP",
+      "statement": "Generates help from the same description, without the hidden options, whole or not at all.",
+      "clients": [
+        "self",
+        "process"
+      ],
+      "faults": [
+        "hidden"
+      ]
+    },
+    {
+      "id": "TEXT",
+      "statement": "Reads owned text values in equals and separate forms without a parser text-size ceiling.",
+      "clients": [
+        "self"
+      ],
+      "faults": [
+        "text-value"
+      ]
+    },
+    {
+      "id": "STREAM",
+      "statement": "Feeds arguments in order, exposes completed values and original operand indices, and commits only a successful scan.",
+      "clients": [
+        "self"
+      ],
+      "faults": [
+        "stream-index",
+        "stream-policy"
+      ]
+    }
   ],
   "clients": [
-    { "id": "self", "package": "tests", "profiles": ["debug", "optimized"] },
-    { "id": "process", "package": "tests", "main": "examples/Main.ob", "profiles": ["debug", "optimized"],
-      "judge": ["sh", "tests/process-check.sh", "{exe}", "{scratch}"] }
+    {
+      "id": "self",
+      "package": "tests",
+      "profiles": [
+        "debug",
+        "optimized"
+      ]
+    },
+    {
+      "id": "process",
+      "package": "tests",
+      "main": "examples/Main.ob",
+      "profiles": [
+        "debug",
+        "optimized"
+      ],
+      "judge": [
+        "sh",
+        "tests/process-check.sh",
+        "{exe}",
+        "{scratch}"
+      ]
+    }
   ],
   "faults": [
-    { "id": "grouped", "file": "src/CLI.ob", "client": "self",
-      "old": "ELSIF s.options[k].kind = FlagKind THEN r.entries[k].present := TRUE;", "new": "ELSIF s.options[k].kind = FlagKind THEN r.entries[k].present := tokenOffset = 1;", "caught": {"at": "CLI.Present(result, \"quiet\")"} },
-    { "id": "missing-value", "file": "src/CLI.ob", "client": "self",
-      "old": "IF j+1 < LEN(token) THEN", "new": "IF j+1 <= LEN(token) THEN", "caught": {"at": "= CLI.MissingValue)"} },
-    { "id": "rollback", "file": "src/CLI.ob", "client": "self",
-      "old": "IF code = Ok THEN result := r END", "new": "result := r", "caught": {"says": "Main.ob:41:"} },
-    { "id": "offset", "file": "src/CLI.ob", "client": "self",
-      "old": "valueOffset + at", "new": "valueOffset", "caught": {"at": "(issue.offset = 12)"} },
-    { "id": "hidden", "file": "src/CLI.ob", "client": "self",
-      "old": "IF ~spec.options[i].hidden THEN", "new": "IF TRUE THEN", "caught": {"at": "ASSERT(needed = 237); FOR"} }
+    {
+      "id": "grouped",
+      "file": "src/CLI.ob",
+      "client": "self",
+      "old": "IF write THEN entries[k].present := TRUE END; status := Ok",
+      "new": "IF write THEN entries[k].present := FALSE END; status := Ok",
+      "caught": {
+        "at": "CLI.Present(result, \"quiet\")"
+      }
+    },
+    {
+      "id": "rollback",
+      "file": "src/CLI.ob",
+      "client": "self",
+      "old": "IF code = Ok THEN\n      FOR i := 0 TO s.nOptions-1 DO entries[i] := working[i] END;",
+      "new": "IF TRUE THEN\n      FOR i := 0 TO s.nOptions-1 DO entries[i] := working[i] END;",
+      "caught": {
+        "at": "(* rollback *)"
+      }
+    },
+    {
+      "id": "offset",
+      "file": "src/CLI.ob",
+      "client": "self",
+      "old": "valueOffset + at",
+      "new": "valueOffset",
+      "caught": {
+        "at": "(issue.offset = 12)"
+      }
+    },
+    {
+      "id": "hidden",
+      "file": "src/CLI.ob",
+      "client": "self",
+      "old": "FOR i := 0 TO s.nOptions-1 DO IF ~options[i].hidden THEN\n      NeedText",
+      "new": "FOR i := 0 TO s.nOptions-1 DO IF TRUE THEN\n      NeedText",
+      "caught": {
+        "at": "ASSERT(needed = 237); FOR"
+      }
+    },
+    {
+      "id": "text-value",
+      "file": "src/CLI.ob",
+      "client": "self",
+      "old": "entries[k].text := value",
+      "new": "entries[k].text := \"\"",
+      "caught": {
+        "at": "text = long"
+      }
+    },
+    {
+      "id": "stream-index",
+      "file": "src/CLI.ob",
+      "client": "self",
+      "old": "IF retainIndices THEN indices[j] := i END",
+      "new": "IF retainIndices THEN indices[j] := 0 END",
+      "caught": {
+        "at": "CLI.PositionalIndexWith(wideResult, indices, 0, value) & (value = 4)"
+      }
+    },
+    {
+      "id": "stream-policy",
+      "file": "src/CLI.ob",
+      "client": "self",
+      "old": "IF scan.operandsFirst & (scan.result.count > 0) THEN\n        code := Fail(issue, InvalidArgs, i, 0, \"\", scan.result.command)\n      ELSE\n        (* Long-option prefix: see ../LIMITS.md#long-option-prefix. *)\n        j := 2;",
+      "new": "IF FALSE THEN\n        code := Fail(issue, InvalidArgs, i, 0, \"\", scan.result.command)\n      ELSE\n        (* Long-option prefix: see ../LIMITS.md#long-option-prefix. *)\n        j := 2;",
+      "caught": {
+        "at": "\"--verbose\", wideWorking, wideWorkingPositionals, stagedIndices, issue) = CLI.InvalidArgs"
+      }
+    }
   ],
-  "example": { "package": "examples", "main": "examples/Main.ob", "profile": "optimized" }
+  "example": {
+    "package": "examples",
+    "main": "examples/Main.ob",
+    "profile": "optimized"
+  }
 }

@@ -3,11 +3,12 @@ name = "@oberon/cli"
 version = "0.1.0"
 dialect = "oberon/07z"
 encoding = "source/utf8"
-description = "Bounded declarative command-line parsing and generated help."
+description = "Caller-sized declarative command-line parsing and generated help."
+keywords = ["oberon", "cli", "command-line", "arguments"]
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
-files = ["src/**", "README.md", "LICENSE"]
+files = ["src/**", "README.md", "LIMITS.md", "CHANGELOG.md", "LICENSE"]
 
 [dependencies]
 "@oberon/stdlib" = "=1.0.0"

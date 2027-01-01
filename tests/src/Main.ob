@@ -1,5 +1,7 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
 MODULE Main;
-IMPORT CLI;
+IMPORT CLI, P := CLI.Process;
 
 PROCEDURE Line(data: ARRAY OF BYTE; VAR at: INTEGER; text: STRING);
 VAR i: INTEGER;
@@ -9,7 +11,17 @@ BEGIN
 END Line;
 
 PROCEDURE main(): INTEGER;
-VAR spec, ranges: CLI.Spec; result: CLI.Result; issue: CLI.Issue;
+VAR spec, ranges, legacyText: CLI.Spec; result: CLI.Result; issue: CLI.Issue;
+    wideSpec: CLI.SpecState; wideOptions: ARRAY 3 OF CLI.Option; wideCommands: ARRAY 1 OF CLI.CommandSpec;
+    scan, freshScan: CLI.Scanner; stagedIndices, indices: ARRAY 65 OF INTEGER;
+    wideResult: CLI.ResultState; wideEntries, wideWorking: ARRAY 3 OF CLI.Entry;
+    widePositionals, wideWorkingPositionals, wideArgs: ARRAY 65 OF STRING;
+    smallEntries, smallWorking: ARRAY 1 OF CLI.Entry;
+    smallPositionals, smallWorkingPositionals: ARRAY 1 OF STRING;
+    processSpec: CLI.Spec; processResult: CLI.Result; processIssue: CLI.Issue;
+    processState: CLI.SpecState; processOptions: ARRAY 1 OF CLI.Option; processCommands: ARRAY 1 OF CLI.CommandSpec;
+    processResultWith: CLI.ResultState; processEntries, processWorking: ARRAY 1 OF CLI.Entry;
+    processPositionals, processWorkingPositionals, processArgs: ARRAY 1 OF STRING;
     args: ARRAY 8 OF STRING; bytes: ARRAY 237 OF BYTE; short: ARRAY 236 OF BYTE;
     value, status, needed, i, at: INTEGER; text, long: STRING;
 BEGIN
@@ -38,7 +50,7 @@ BEGIN
   args[0] := "serve"; args[1] := "--port=65536";
   ASSERT(CLI.Parse(spec, args, 2, result, issue) = CLI.InvalidValue);
   ASSERT((issue.index = 1) & (issue.offset = 12) & (issue.option = "port") & (issue.expected = CLI.IntegerExpected));
-  ASSERT(CLI.GetInt(result, "port", value) & (value = 8080));
+  ASSERT(CLI.GetInt(result, "port", value) & (value = 8080)); (* rollback *)
   args[1] := "--port=1"; args[2] := "--port=2";
   ASSERT(CLI.Parse(spec, args, 3, result, issue) = CLI.Duplicate);
   ASSERT((issue.index = 2) & (issue.offset = 2) & (issue.option = "port"));
@@ -57,8 +69,8 @@ BEGIN
   ASSERT((issue.index = 1) & (issue.offset = 7));
   long := ""; FOR i := 0 TO 256 DO long := long + "a" END;
   args[1] := "--port"; args[2] := long;
-  ASSERT(CLI.Parse(spec, args, 3, result, issue) = CLI.TooMany);
-  ASSERT((issue.index = 2) & (issue.offset = 256) & (issue.option = "port") & (issue.expected = CLI.IntegerExpected));
+  ASSERT(CLI.Parse(spec, args, 3, result, issue) = CLI.InvalidValue);
+  ASSERT((issue.index = 2) & (issue.offset = 0) & (issue.option = "port") & (issue.expected = CLI.IntegerExpected));
   args[0] := "--help"; ASSERT(CLI.Parse(spec, args, 1, result, issue) = CLI.HelpRequested);
   FOR i := 0 TO 235 DO short[i] := 77 END;
   needed := 0; ASSERT(CLI.Help(spec, "demo", short, needed) = CLI.NoSpace);
@@ -76,5 +88,125 @@ BEGIN
   ASSERT(CLI.GetInt(result, "number", value) & (value = 9223372036854775807));
   args[0] := "--number=9223372036854775808"; ASSERT(CLI.Parse(ranges, args, 1, result, issue) = CLI.InvalidValue);
   ASSERT(CLI.GetInt(result, "number", value) & (value = 9223372036854775807));
+  CLI.InitWith(wideSpec);
+  ASSERT(CLI.CommandWith(wideSpec, wideCommands, "run", "Run") = CLI.Ok);
+  ASSERT(CLI.ScopeWith(wideSpec, wideCommands, "run") = CLI.Ok);
+  ASSERT(CLI.TextWith(wideSpec, wideOptions, "by", "b", "Field", FALSE) = CLI.Ok);
+  ASSERT(CLI.IntegerWith(wideSpec, wideOptions, "number", "n", 1, 9, "Number") = CLI.Ok);
+  ASSERT(CLI.HideWith(wideSpec, wideOptions, "number") = CLI.Ok);
+  ASSERT(CLI.ScopeWith(wideSpec, wideCommands, "") = CLI.Ok);
+  ASSERT(CLI.FlagWith(wideSpec, wideOptions, "verbose", "v", "Verbose") = CLI.Ok);
+  ASSERT(CLI.HelpWith(wideSpec, wideOptions, wideCommands, "wide", bytes, needed) = CLI.Ok);
+  long := ""; FOR i := 0 TO 256 DO long := long + "é" END;
+  wideArgs[0] := "run"; wideArgs[1] := "--by=" + long;
+  FOR i := 2 TO 64 DO wideArgs[i] := "arg" END;
+  ASSERT(CLI.ParseWith(wideSpec, wideOptions, wideCommands, wideArgs, 65, wideResult,
+    wideEntries, wideWorking, widePositionals, wideWorkingPositionals, issue) = CLI.Ok);
+  ASSERT(CLI.GetTextWith(wideResult, wideEntries, "by", text) & (text = long));
+  ASSERT((CLI.SelectedWith(wideResult) = "run") & (CLI.ArgumentCountWith(wideResult) = 65));
+  ASSERT(CLI.PositionalWith(wideResult, widePositionals, 62, text) & (text = "arg"));
+  wideArgs[0] := "run"; wideArgs[1] := "--number=4"; wideArgs[2] := "--verbose";
+  ASSERT(CLI.ParseWith(wideSpec, wideOptions, wideCommands, wideArgs, 3, wideResult,
+    wideEntries, wideWorking, widePositionals, wideWorkingPositionals, issue) = CLI.Ok);
+  ASSERT(CLI.GetIntWith(wideResult, wideEntries, "number", value) & (value = 4));
+  ASSERT(CLI.PresentWith(wideResult, wideEntries, "verbose"));
+  wideArgs[0] := "run"; wideArgs[1] := "--by";
+  ASSERT(CLI.ParseWith(wideSpec, wideOptions, wideCommands, wideArgs, 2, wideResult,
+    wideEntries, wideWorking, widePositionals, wideWorkingPositionals, issue) = CLI.MissingValue);
+  ASSERT(CLI.GetIntWith(wideResult, wideEntries, "number", value) & (value = 4));
+  wideArgs[0] := "run"; wideArgs[1] := "--by=refused"; wideArgs[2] := "arg";
+  ASSERT(CLI.ParseWith(wideSpec, wideOptions, wideCommands, wideArgs, 3, wideResult,
+    smallEntries, smallWorking, smallPositionals, smallWorkingPositionals, issue) = CLI.NoSpace);
+  ASSERT(CLI.GetIntWith(wideResult, wideEntries, "number", value) & (value = 4));
+  wideArgs[0] := "run"; wideArgs[1] := "--by"; wideArgs[2] := "field";
+  ASSERT(CLI.ParseWith(wideSpec, wideOptions, wideCommands, wideArgs, 3, wideResult,
+    wideEntries, wideWorking, widePositionals, wideWorkingPositionals, issue) = CLI.Ok);
+  ASSERT(CLI.GetTextWith(wideResult, wideEntries, "by", text) & (text = "field"));
+  wideArgs[0] := "run"; wideArgs[1] := "--by=";
+  ASSERT(CLI.ParseWith(wideSpec, wideOptions, wideCommands, wideArgs, 2, wideResult,
+    wideEntries, wideWorking, widePositionals, wideWorkingPositionals, issue) = CLI.Ok);
+  ASSERT(CLI.GetTextWith(wideResult, wideEntries, "by", text) & (text = ""));
+  text := "unchanged"; ASSERT(~CLI.GetTextWith(wideResult, wideEntries, "missing", text) & (text = "unchanged"));
+  wideArgs[0] := "run"; wideArgs[1] := "--by=-field";
+  ASSERT(CLI.ParseWith(wideSpec, wideOptions, wideCommands, wideArgs, 2, wideResult,
+    wideEntries, wideWorking, widePositionals, wideWorkingPositionals, issue) = CLI.Ok);
+  ASSERT(CLI.GetTextWith(wideResult, wideEntries, "by", text) & (text = "-field"));
+  wideArgs[0] := "run"; wideArgs[1] := "--by"; wideArgs[2] := "-field";
+  ASSERT(CLI.ParseWith(wideSpec, wideOptions, wideCommands, wideArgs, 3, wideResult,
+    wideEntries, wideWorking, widePositionals, wideWorkingPositionals, issue) = CLI.InvalidValue);
+  ASSERT(CLI.GetTextWith(wideResult, wideEntries, "by", text) & (text = "-field"));
+  wideArgs[0] := "run"; wideArgs[1] := "--by=one"; wideArgs[2] := "--by=two";
+  ASSERT(CLI.ParseWith(wideSpec, wideOptions, wideCommands, wideArgs, 3, wideResult,
+    wideEntries, wideWorking, widePositionals, wideWorkingPositionals, issue) = CLI.Duplicate);
+  ASSERT(CLI.GetTextWith(wideResult, wideEntries, "by", text) & (text = "-field"));
+  wideArgs[0] := "run"; wideArgs[1] := "--by=field"; wideArgs[2] := "--"; wideArgs[3] := "-file";
+  ASSERT(CLI.ParseWith(wideSpec, wideOptions, wideCommands, wideArgs, 4, wideResult,
+    wideEntries, wideWorking, widePositionals, wideWorkingPositionals, issue) = CLI.Ok);
+  ASSERT(CLI.PositionalWith(wideResult, widePositionals, 0, text) & (text = "-file"));
+  wideArgs[0] := "--help"; wideArgs[1] := "--by=field";
+  ASSERT(CLI.ParseWith(wideSpec, wideOptions, wideCommands, wideArgs, 2, wideResult,
+    wideEntries, wideWorking, widePositionals, wideWorkingPositionals, issue) = CLI.HelpRequested);
+  (* Olog-like caller: validate every completed value before reading the next token. *)
+  ASSERT(CLI.FeedWith(freshScan, wideSpec, wideOptions, wideCommands, "run", wideWorking, wideWorkingPositionals, stagedIndices, issue) = CLI.InvalidArgs);
+  ASSERT(CLI.BeginWith(scan, wideSpec, wideOptions, wideCommands, wideWorking, TRUE, issue) = CLI.Ok);
+  ASSERT(CLI.FeedWith(scan, wideSpec, wideOptions, wideCommands, "run", wideWorking, wideWorkingPositionals, stagedIndices, issue) = CLI.Ok);
+  ASSERT(CLI.FeedWith(scan, wideSpec, wideOptions, wideCommands, "--by", wideWorking, wideWorkingPositionals, stagedIndices, issue) = CLI.Ok);
+  ASSERT(scan.option = -1);
+  ASSERT(CLI.FeedWith(scan, wideSpec, wideOptions, wideCommands, "field", wideWorking, wideWorkingPositionals, stagedIndices, issue) = CLI.Ok);
+  ASSERT((scan.option = 0) & CLI.GetTextWith(scan.result, wideWorking, "by", text) & (text = "field"));
+  ASSERT(CLI.FeedWith(scan, wideSpec, wideOptions, wideCommands, "--", wideWorking, wideWorkingPositionals, stagedIndices, issue) = CLI.Ok);
+  ASSERT(CLI.FeedWith(scan, wideSpec, wideOptions, wideCommands, "-file", wideWorking, wideWorkingPositionals, stagedIndices, issue) = CLI.Ok);
+  ASSERT(scan.operand = 0);
+  ASSERT(CLI.FinishWith(scan, wideSpec, wideOptions, wideWorking, wideWorkingPositionals, stagedIndices,
+    wideResult, wideEntries, widePositionals, indices, issue) = CLI.Ok);
+  ASSERT((CLI.PositionalCountWith(wideResult) = 1) & CLI.PositionalIndexWith(wideResult, indices, 0, value) & (value = 4));
+  ASSERT(CLI.PositionalWith(wideResult, widePositionals, 0, text) & (text = "-file"));
+  ASSERT(CLI.BeginWith(scan, wideSpec, wideOptions, wideCommands, wideWorking, TRUE, issue) = CLI.Ok);
+  ASSERT(CLI.FeedWith(scan, wideSpec, wideOptions, wideCommands, "run", wideWorking, wideWorkingPositionals, stagedIndices, issue) = CLI.Ok);
+  ASSERT(CLI.FeedWith(scan, wideSpec, wideOptions, wideCommands, "file", wideWorking, wideWorkingPositionals, stagedIndices, issue) = CLI.Ok);
+  ASSERT(CLI.FeedWith(scan, wideSpec, wideOptions, wideCommands, "--verbose", wideWorking, wideWorkingPositionals, stagedIndices, issue) = CLI.InvalidArgs);
+  ASSERT((issue.index = 2) & CLI.GetTextWith(wideResult, wideEntries, "by", text) & (text = "field"));
+  ASSERT(CLI.FeedWith(scan, wideSpec, wideOptions, wideCommands, "other", wideWorking, wideWorkingPositionals, stagedIndices, issue) = CLI.InvalidArgs);
+  ASSERT(issue.index = 2);
+  ASSERT(CLI.BeginWith(scan, wideSpec, wideOptions, wideCommands, wideWorking, TRUE, issue) = CLI.Ok);
+  ASSERT(CLI.FeedWith(scan, wideSpec, wideOptions, wideCommands, "run", wideWorking, wideWorkingPositionals, stagedIndices, issue) = CLI.Ok);
+  ASSERT(CLI.FeedWith(scan, wideSpec, wideOptions, wideCommands, "file", wideWorking, wideWorkingPositionals, stagedIndices, issue) = CLI.Ok);
+  ASSERT(CLI.FeedWith(scan, wideSpec, wideOptions, wideCommands, "--", wideWorking, wideWorkingPositionals, stagedIndices, issue) = CLI.InvalidArgs);
+  ASSERT(issue.index = 2);
+  ASSERT(CLI.BeginWith(scan, wideSpec, wideOptions, wideCommands, wideWorking, FALSE, issue) = CLI.Ok);
+  ASSERT(CLI.FeedWith(scan, wideSpec, wideOptions, wideCommands, "run", wideWorking, wideWorkingPositionals, stagedIndices, issue) = CLI.Ok);
+  ASSERT(CLI.FeedWith(scan, wideSpec, wideOptions, wideCommands, "--by", wideWorking, wideWorkingPositionals, stagedIndices, issue) = CLI.Ok);
+  ASSERT(CLI.FinishWith(scan, wideSpec, wideOptions, wideWorking, wideWorkingPositionals, stagedIndices,
+    wideResult, wideEntries, widePositionals, indices, issue) = CLI.MissingValue);
+  ASSERT((issue.index = 1) & CLI.GetTextWith(wideResult, wideEntries, "by", text) & (text = "field"));
+  ASSERT(CLI.FinishWith(scan, wideSpec, wideOptions, wideWorking, wideWorkingPositionals, stagedIndices,
+    wideResult, wideEntries, widePositionals, indices, issue) = CLI.MissingValue);
+  ASSERT(issue.index = 1);
+  ASSERT(CLI.BeginWith(scan, wideSpec, wideOptions, wideCommands, wideWorking, FALSE, issue) = CLI.Ok);
+  ASSERT(CLI.FeedWith(scan, wideSpec, wideOptions, wideCommands, "run", wideWorking, wideWorkingPositionals, stagedIndices, issue) = CLI.Ok);
+  ASSERT(CLI.FeedWith(scan, wideSpec, wideOptions, wideCommands, "file", wideWorking, wideWorkingPositionals, stagedIndices, issue) = CLI.Ok);
+  ASSERT(CLI.FeedWith(scan, wideSpec, wideOptions, wideCommands, "--verbose", wideWorking, wideWorkingPositionals, stagedIndices, issue) = CLI.Ok);
+  ASSERT(CLI.FinishWith(scan, wideSpec, wideOptions, wideWorking, wideWorkingPositionals, stagedIndices,
+    wideResult, wideEntries, widePositionals, indices, issue) = CLI.Ok);
+  ASSERT(CLI.PresentWith(wideResult, wideEntries, "verbose"));
+  ASSERT(CLI.BeginWith(scan, wideSpec, wideOptions, wideCommands, wideWorking, FALSE, issue) = CLI.Ok);
+  ASSERT(CLI.FeedWith(scan, wideSpec, wideOptions, wideCommands, "run", wideWorking, wideWorkingPositionals, stagedIndices, issue) = CLI.Ok);
+  ASSERT(CLI.FeedWith(scan, wideSpec, wideOptions, wideCommands, "--help", wideWorking, wideWorkingPositionals, stagedIndices, issue) = CLI.HelpRequested);
+  ASSERT(issue.index = 1);
+  CLI.Init(legacyText);
+  ASSERT(CLI.Text(legacyText, "by", "b", "Field") = CLI.Ok);
+  ASSERT(CLI.TextWithDash(legacyText, "dash", "d", "Dash", TRUE) = CLI.Ok);
+  args[0] := "--by=value"; ASSERT(CLI.Parse(legacyText, args, 1, result, issue) = CLI.Ok);
+  ASSERT(CLI.GetText(result, "by", text) & (text = "value") & (CLI.ArgumentCount(result) = 1));
+  args[0] := "--dash"; args[1] := "-field";
+  ASSERT(CLI.Parse(legacyText, args, 2, result, issue) = CLI.Ok);
+  ASSERT(CLI.GetText(result, "dash", text) & (text = "-field"));
+  ASSERT(CLI.Parse(legacyText, args, 0, result, issue) = CLI.Ok);
+  text := "absent"; ASSERT(~CLI.GetText(result, "by", text) & (text = "absent"));
+  CLI.Init(processSpec); ASSERT(P.ParseProcess(processSpec, processResult, processIssue) = CLI.Ok);
+  CLI.InitWith(processState);
+  ASSERT(P.ParseProcessWith(processState, processOptions, processCommands, processArgs,
+    processResultWith, processEntries, processWorking, processPositionals,
+    processWorkingPositionals, processIssue) = CLI.Ok);
 RETURN 0 END main;
 END Main.

@@ -1,40 +1,49 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
 MODULE CLI;
-IMPORT Text, UTF8 := Text.UTF8;
+IMPORT T := Text, UTF8 := Text.UTF8;
 
 CONST
   Ok* = 0; HelpRequested* = 1; InvalidSpec* = 2; InvalidArgs* = 3;
   UnknownOption* = 4; MissingValue* = 5; InvalidValue* = 6;
   Duplicate* = 7; UnknownCommand* = 8; NoSpace* = 9; TooMany* = 10;
+  (* Compatibility wrappers: see ../LIMITS.md#legacy-storage. *)
   MaxOptions* = 32; MaxCommands* = 8; MaxArgs* = 64; MaxScalar* = 256;
-  FlagExpected* = 1; IntegerExpected* = 2;
-  FlagKind = 1; IntegerKind = 2;
+  FlagExpected* = 1; IntegerExpected* = 2; TextExpected* = 3;
+  FlagKind = 1; IntegerKind = 2; TextKind = 3;
 
 TYPE
-  Option = RECORD
-    name, short, help, scope: STRING;
-    kind, low, high: INTEGER; hidden: BOOLEAN
-  END;
-  CommandSpec = RECORD name, help: STRING END;
-  Spec* = RECORD
-    options: ARRAY MaxOptions OF Option; commands: ARRAY MaxCommands OF CommandSpec;
-    nOptions, nCommands: INTEGER; scope: STRING; initialized: BOOLEAN
-  END;
-  Entry = RECORD name: STRING; present: BOOLEAN; kind, number: INTEGER END;
-  Result* = RECORD
-    entries: ARRAY MaxOptions OF Entry; positionals: ARRAY MaxArgs OF STRING;
-    count, nOptions: INTEGER; command: STRING
-  END;
+  (** A declared option; callers allocate an array for the With API. *)
+  Option* = RECORD name, short, help, scope: STRING; kind, low, high: INTEGER;
+    hidden, allowLeadingDash: BOOLEAN END;
+  (** A declared command; callers allocate an array for the With API. *)
+  CommandSpec* = RECORD name, help: STRING END;
+  (** Declaration counters and the active declaration scope. *)
+  SpecState* = RECORD nOptions, nCommands: INTEGER; scope: STRING; initialized: BOOLEAN END;
+  (** A parsed option value; callers allocate an array for the With API. *)
+  Entry* = RECORD name, text: STRING; present: BOOLEAN; kind, number: INTEGER END;
+  (** Parsed-result counters and selected command. *)
+  ResultState* = RECORD count, nOptions, arguments: INTEGER; command: STRING END;
+  (** The first declaration or argument error. *)
   Issue* = RECORD index*, offset*, kind*, expected*: INTEGER; option*, command*: STRING END;
-  HelpBuffer = RECORD data: ARRAY 65536 OF BYTE; n: INTEGER; valid: BOOLEAN END;
-
-PROCEDURE Init*(VAR spec: Spec);
-VAR fresh: Spec;
-BEGIN spec := fresh; spec.initialized := TRUE END Init;
+  (** Incremental scan state. Staged arrays belong to the caller until FinishWith. *)
+  Scanner* = RECORD
+    result*: ResultState; option*, operand*: INTEGER; index: INTEGER;
+    pending, pendingIndex, pendingOffset, pendingMissingOffset, terminal: INTEGER;
+    stopped, operandsFirst, initialized, finished: BOOLEAN;
+    first: Issue
+  END;
+  (** Legacy declaration storage. Use SpecState and With calls for a caller budget. *)
+  Spec* = RECORD state: SpecState; options: ARRAY MaxOptions OF Option;
+    commands: ARRAY MaxCommands OF CommandSpec END;
+  (** Legacy result storage. Use ResultState and With calls for a caller budget. *)
+  Result* = RECORD state: ResultState; entries, scratchEntries: ARRAY MaxOptions OF Entry;
+    positionals, scratchPositionals: ARRAY MaxArgs OF STRING END;
 
 PROCEDURE ValidName(s: STRING): BOOLEAN;
 VAR i, c: INTEGER; ok: BOOLEAN;
 BEGIN
-  ok := (LEN(s) > 0) & (LEN(s) <= MaxScalar); i := 0;
+  ok := LEN(s) > 0; i := 0;
   WHILE ok & (i < LEN(s)) DO
     c := ORD(s[i]);
     ok := ((c >= 97) & (c <= 122)) OR ((i > 0) & (c >= 48) & (c <= 57)) OR ((i > 0) & (c = 45));
@@ -42,73 +51,104 @@ BEGIN
   END
 RETURN ok END ValidName;
 
-PROCEDURE FindCommand(s: Spec; name: STRING): INTEGER;
+PROCEDURE FindCommand(s: SpecState; commands: ARRAY OF CommandSpec; name: STRING): INTEGER;
 VAR i, found: INTEGER;
 BEGIN
   i := 0; found := -1;
-  WHILE (i < s.nCommands) & (found < 0) DO
-    IF s.commands[i].name = name THEN found := i END; INC(i)
-  END
+  WHILE (i < s.nCommands) & (found < 0) DO IF commands[i].name = name THEN found := i END; INC(i) END
 RETURN found END FindCommand;
 
-PROCEDURE Command*(VAR spec: Spec; name, help: STRING): INTEGER;
-VAR status: INTEGER;
-BEGIN
-  IF ~spec.initialized OR ~ValidName(name) OR (LEN(help) > MaxScalar) OR (FindCommand(spec, name) >= 0) THEN status := InvalidSpec
-  ELSIF spec.nCommands = MaxCommands THEN status := TooMany
-  ELSE spec.commands[spec.nCommands].name := name; spec.commands[spec.nCommands].help := help; INC(spec.nCommands); status := Ok END
-RETURN status END Command;
-
-PROCEDURE Scope*(VAR spec: Spec; name: STRING): INTEGER;
-VAR status: INTEGER;
-BEGIN
-  IF ~spec.initialized OR ((LEN(name) > 0) & (FindCommand(spec, name) < 0)) THEN status := InvalidSpec
-  ELSE spec.scope := name; status := Ok END
-RETURN status END Scope;
-
-PROCEDURE FindOption(s: Spec; name: STRING): INTEGER;
+PROCEDURE FindOption(s: SpecState; options: ARRAY OF Option; name: STRING): INTEGER;
 VAR i, found: INTEGER;
 BEGIN
   i := 0; found := -1;
-  WHILE (i < s.nOptions) & (found < 0) DO IF s.options[i].name = name THEN found := i END; INC(i) END
+  WHILE (i < s.nOptions) & (found < 0) DO IF options[i].name = name THEN found := i END; INC(i) END
 RETURN found END FindOption;
 
-PROCEDURE Add(VAR spec: Spec; name, short, help: STRING; kind, low, high: INTEGER): INTEGER;
+PROCEDURE FindShort(s: SpecState; options: ARRAY OF Option; short: STRING): INTEGER;
+VAR i, found: INTEGER;
+BEGIN
+  i := 0; found := -1;
+  WHILE (i < s.nOptions) & (found < 0) DO IF options[i].short = short THEN found := i END; INC(i) END
+RETURN found END FindShort;
+
+PROCEDURE Fail(VAR issue: Issue; code, index, offset: INTEGER; option, command: STRING): INTEGER;
+BEGIN
+  issue.kind := code; issue.expected := 0; issue.index := index; issue.offset := offset;
+  issue.option := option; issue.command := command
+RETURN code END Fail;
+
+(** Starts a declaration using caller-owned command and option arrays. *)
+PROCEDURE InitWith*(VAR spec: SpecState);
+VAR fresh: SpecState;
+BEGIN spec := fresh; spec.initialized := TRUE END InitWith;
+
+(** Adds a command to caller-owned storage. *)
+PROCEDURE CommandWith*(VAR spec: SpecState; VAR commands: ARRAY OF CommandSpec; name, help: STRING): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ~spec.initialized OR (spec.nCommands < 0) OR (spec.nCommands > LEN(commands)) OR ~ValidName(name) OR
+     (FindCommand(spec, commands, name) >= 0) THEN status := InvalidSpec
+  ELSIF spec.nCommands >= LEN(commands) THEN status := NoSpace
+  ELSE commands[spec.nCommands].name := name; commands[spec.nCommands].help := help; INC(spec.nCommands); status := Ok END
+RETURN status END CommandWith;
+
+(** Selects a command scope for following declarations. *)
+PROCEDURE ScopeWith*(VAR spec: SpecState; commands: ARRAY OF CommandSpec; name: STRING): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF ~spec.initialized OR (spec.nCommands < 0) OR (spec.nCommands > LEN(commands)) OR
+     ((LEN(name) > 0) & (FindCommand(spec, commands, name) < 0)) THEN status := InvalidSpec
+  ELSE spec.scope := name; status := Ok END
+RETURN status END ScopeWith;
+
+PROCEDURE AddWith(VAR spec: SpecState; VAR options: ARRAY OF Option;
+                  name, short, help: STRING; kind, low, high: INTEGER; allowLeadingDash: BOOLEAN): INTEGER;
 VAR status, i: INTEGER; clash: BOOLEAN;
 BEGIN
   clash := FALSE;
   FOR i := 0 TO spec.nOptions-1 DO
-    IF (spec.options[i].name = name) OR ((LEN(short) > 0) & (spec.options[i].short = short)) THEN clash := TRUE END
+    IF (options[i].name = name) OR ((LEN(short) > 0) & (options[i].short = short)) THEN clash := TRUE END
   END;
-  IF ~spec.initialized OR ~ValidName(name) OR (name = "help") OR (short = "h") OR
-     (LEN(short) > 1) OR ((LEN(short) = 1) & ~ValidName(short)) OR (LEN(help) > MaxScalar) OR
-     (kind = IntegerKind) & (low > high) OR clash THEN status := InvalidSpec
-  ELSIF spec.nOptions = MaxOptions THEN status := TooMany
+  IF ~spec.initialized OR (spec.nOptions < 0) OR (spec.nOptions > LEN(options)) OR ~ValidName(name) OR
+     (name = "help") OR (short = "h") OR (LEN(short) > 1) OR
+     ((LEN(short) = 1) & ~ValidName(short)) OR ((kind = IntegerKind) & (low > high)) OR clash THEN status := InvalidSpec
+  ELSIF spec.nOptions >= LEN(options) THEN status := NoSpace
   ELSE
-    i := spec.nOptions; spec.options[i].name := name; spec.options[i].short := short;
-    spec.options[i].help := help; spec.options[i].scope := spec.scope;
-    spec.options[i].kind := kind; spec.options[i].low := low; spec.options[i].high := high;
+    i := spec.nOptions; options[i].name := name; options[i].short := short;
+    options[i].help := help; options[i].scope := spec.scope; options[i].kind := kind;
+    options[i].low := low; options[i].high := high; options[i].hidden := FALSE; options[i].allowLeadingDash := allowLeadingDash;
     INC(spec.nOptions); status := Ok
   END
-RETURN status END Add;
+RETURN status END AddWith;
 
-PROCEDURE Flag*(VAR spec: Spec; name, short, help: STRING): INTEGER;
-RETURN Add(spec, name, short, help, FlagKind, 0, 0) END Flag;
-PROCEDURE Integer*(VAR spec: Spec; name, short: STRING; low, high: INTEGER; help: STRING): INTEGER;
-RETURN Add(spec, name, short, help, IntegerKind, low, high) END Integer;
-PROCEDURE Hide*(VAR spec: Spec; name: STRING): INTEGER;
+(** Adds a flag to caller-owned option storage. *)
+PROCEDURE FlagWith*(VAR spec: SpecState; VAR options: ARRAY OF Option; name, short, help: STRING): INTEGER;
+RETURN AddWith(spec, options, name, short, help, FlagKind, 0, 0, FALSE) END FlagWith;
+
+(** Adds a bounded signed integer option to caller-owned option storage. *)
+PROCEDURE IntegerWith*(VAR spec: SpecState; VAR options: ARRAY OF Option;
+                       name, short: STRING; low, high: INTEGER; help: STRING): INTEGER;
+RETURN AddWith(spec, options, name, short, help, IntegerKind, low, high, FALSE) END IntegerWith;
+
+(** Adds a text option. The boolean permits dash-leading separate values for this option alone. *)
+PROCEDURE TextWith*(VAR spec: SpecState; VAR options: ARRAY OF Option;
+                    name, short, help: STRING; allowLeadingDash: BOOLEAN): INTEGER;
+RETURN AddWith(spec, options, name, short, help, TextKind, 0, 0, allowLeadingDash) END TextWith;
+
+(** Hides an option in generated help without disabling it. *)
+PROCEDURE HideWith*(VAR spec: SpecState; VAR options: ARRAY OF Option; name: STRING): INTEGER;
 VAR i, status: INTEGER;
 BEGIN
-  i := FindOption(spec, name);
-  IF ~spec.initialized OR (i < 0) THEN status := InvalidSpec
-  ELSIF spec.options[i].scope # spec.scope THEN status := InvalidSpec
-  ELSE spec.options[i].hidden := TRUE; status := Ok END
-RETURN status END Hide;
+  IF ~spec.initialized OR (spec.nOptions < 0) OR (spec.nOptions > LEN(options)) THEN status := InvalidSpec
+  ELSE
+  i := FindOption(spec, options, name);
+  IF (i < 0) OR (options[i].scope # spec.scope) THEN status := InvalidSpec
+  ELSE options[i].hidden := TRUE; status := Ok END
+  END
+RETURN status END HideWith;
 
-PROCEDURE Fail(VAR issue: Issue; code, index, offset: INTEGER; option, command: STRING): INTEGER;
-BEGIN issue.kind := code; issue.expected := 0; issue.index := index; issue.offset := offset; issue.option := option; issue.command := command
-RETURN code END Fail;
-
+(* INTEGER decimal boundary: see ../LIMITS.md#integer-range. *)
 PROCEDURE Number(text: STRING; VAR value: INTEGER; VAR offset: INTEGER): BOOLEAN;
 VAR i, digit, v, last: INTEGER; neg, ok: BOOLEAN;
 BEGIN
@@ -120,192 +160,379 @@ BEGIN
     IF (digit < 0) OR (digit > 9) THEN ok := FALSE
     ELSE
       last := 7; IF neg THEN last := 8 END;
+      (* Decimal boundary: see ../LIMITS.md#integer-range. *)
       IF (v < -922337203685477580) OR ((v = -922337203685477580) & (digit > last)) THEN ok := FALSE
       ELSE v := v*10-digit; INC(i) END
     END
   END;
-  offset := i;
-  IF ok THEN IF ~neg THEN v := -v END; value := v END
+  offset := i; IF ok THEN IF ~neg THEN v := -v END; value := v END
 RETURN ok END Number;
 
-PROCEDURE Apply(s: Spec; VAR r: Result; VAR issue: Issue; k: INTEGER; value: STRING;
+PROCEDURE Apply(s: SpecState; options: ARRAY OF Option;
+                VAR r: ResultState; VAR entries: ARRAY OF Entry; write: BOOLEAN;
+                VAR issue: Issue; k: INTEGER; value: STRING; equals: BOOLEAN;
                 tokenIndex, tokenOffset, valueIndex, valueOffset: INTEGER): INTEGER;
 VAR status, number, at: INTEGER; valid: BOOLEAN;
 BEGIN
-  IF (LEN(s.options[k].scope) > 0) & (s.options[k].scope # r.command) THEN
-    status := Fail(issue, UnknownOption, tokenIndex, tokenOffset, s.options[k].name, r.command)
-  ELSIF (s.options[k].kind = IntegerKind) & r.entries[k].present THEN
-    status := Fail(issue, Duplicate, tokenIndex, tokenOffset, s.options[k].name, r.command)
-  ELSIF s.options[k].kind = FlagKind THEN r.entries[k].present := TRUE; status := Ok
-  ELSE
+  IF (LEN(options[k].scope) > 0) & (options[k].scope # r.command) THEN
+    status := Fail(issue, UnknownOption, tokenIndex, tokenOffset, options[k].name, r.command)
+  ELSIF (options[k].kind # FlagKind) & entries[k].present THEN
+    status := Fail(issue, Duplicate, tokenIndex, tokenOffset, options[k].name, r.command)
+  ELSIF options[k].kind = FlagKind THEN
+    IF write THEN entries[k].present := TRUE END; status := Ok
+  ELSIF options[k].kind = IntegerKind THEN
     valid := Number(value, number, at);
-    IF ~valid OR (number < s.options[k].low) OR (number > s.options[k].high) THEN
-      status := Fail(issue, InvalidValue, valueIndex, valueOffset + at, s.options[k].name, r.command)
-    ELSE r.entries[k].present := TRUE; r.entries[k].number := number; status := Ok END
+    IF ~valid OR (number < options[k].low) OR (number > options[k].high) THEN
+      status := Fail(issue, InvalidValue, valueIndex, valueOffset + at, options[k].name, r.command)
+    ELSE IF write THEN entries[k].present := TRUE; entries[k].number := number END; status := Ok END
+  ELSIF (~equals) & ~options[k].allowLeadingDash & (LEN(value) > 0) & (value[0] = "-") THEN
+    status := Fail(issue, InvalidValue, valueIndex, valueOffset, options[k].name, r.command)
+  ELSE
+    IF write THEN entries[k].present := TRUE; entries[k].text := value END; status := Ok
   END
 RETURN status END Apply;
 
-PROCEDURE Parse*(spec: Spec; args: ARRAY OF STRING; count: INTEGER;
-                 VAR result: Result; VAR issue: Issue): INTEGER;
-VAR r: Result; blank: Issue; token, name, val, short: STRING;
-    i, j, k, q, code, valueIndex, valueOffset, optionOffset, optionIndex: INTEGER;
-    stop, matched, valid: BOOLEAN;
+(** Begins an incremental scan. Working arrays are caller-owned and must not alias outputs. *)
+PROCEDURE BeginWith*(VAR scan: Scanner; s: SpecState; options: ARRAY OF Option;
+                     commands: ARRAY OF CommandSpec; VAR working: ARRAY OF Entry;
+                     optionsBeforeOperands: BOOLEAN; VAR issue: Issue): INTEGER;
+VAR fresh: Scanner; blank: Issue; i, code: INTEGER;
 BEGIN
-  issue := blank; issue.index := -1; issue.offset := -1; code := Ok;
-  IF ~spec.initialized THEN code := Fail(issue, InvalidSpec, -1, -1, "", "")
-  ELSIF (count < 0) OR (count > LEN(args)) THEN code := Fail(issue, InvalidArgs, -1, -1, "", "")
-  ELSIF count > MaxArgs THEN code := Fail(issue, TooMany, -1, -1, "", "")
+  scan := fresh; scan.pending := -1; scan.option := -1; scan.operand := -1;
+  scan.operandsFirst := optionsBeforeOperands; issue := blank; issue.index := -1; issue.offset := -1;
+  IF ~s.initialized OR (s.nOptions < 0) OR (s.nOptions > LEN(options)) OR
+     (s.nCommands < 0) OR (s.nCommands > LEN(commands)) THEN code := Fail(issue, InvalidSpec, -1, -1, "", "")
+  ELSIF LEN(working) < s.nOptions THEN code := Fail(issue, NoSpace, -1, -1, "", "")
   ELSE
-    FOR i := 0 TO spec.nOptions-1 DO r.entries[i].name := spec.options[i].name; r.entries[i].kind := spec.options[i].kind END;
-    r.nOptions := spec.nOptions; i := 0; stop := FALSE;
-    WHILE (i < count) & (code = Ok) DO
-      token := args[i]; optionIndex := i; k := -1;
-      IF LEN(token) > MaxScalar THEN code := Fail(issue, TooMany, i, MaxScalar, "", r.command)
-      ELSIF ~stop & (token = "--") THEN stop := TRUE
-      ELSIF ~stop & (LEN(token) > 2) & (token[0] = "-") & (token[1] = "-") THEN
+    scan.result.nOptions := s.nOptions;
+    FOR i := 0 TO s.nOptions-1 DO
+      working[i].name := options[i].name; working[i].kind := options[i].kind;
+      working[i].present := FALSE; working[i].number := 0; working[i].text := ""
+    END;
+    scan.initialized := TRUE; code := Ok
+  END;
+  scan.terminal := code; scan.first := issue
+RETURN code END BeginWith;
+
+(** Feeds one argument. option and operand identify the last completed option or operand, or -1.
+    The caller may validate the staged values before feeding the next argument. *)
+PROCEDURE Feed(VAR scan: Scanner; s: SpecState; options: ARRAY OF Option;
+                    commands: ARRAY OF CommandSpec; token: STRING; VAR working: ARRAY OF Entry;
+                    VAR positionals: ARRAY OF STRING; VAR indices: ARRAY OF INTEGER;
+                    retainIndices: BOOLEAN; VAR issue: Issue): INTEGER;
+VAR name, val, short: STRING; blank: Issue;
+    i, j, k, code, offset: INTEGER; valid, equals: BOOLEAN;
+BEGIN
+  issue := blank; issue.index := -1; issue.offset := -1;
+  scan.option := -1; scan.operand := -1; i := scan.index; k := -1; code := scan.terminal;
+  IF ~scan.initialized THEN code := Fail(issue, InvalidArgs, -1, -1, "", "")
+  ELSIF code # Ok THEN issue := scan.first
+  ELSIF scan.finished THEN code := Fail(issue, InvalidArgs, -1, -1, "", "")
+  ELSIF ~s.initialized OR (s.nOptions # scan.result.nOptions) OR (s.nOptions > LEN(options)) OR
+        (s.nOptions > LEN(working)) OR (s.nCommands < 0) OR (s.nCommands > LEN(commands)) OR
+        (scan.result.count > LEN(positionals)) OR (retainIndices & (scan.result.count > LEN(indices))) THEN
+    code := Fail(issue, InvalidArgs, i, 0, "", scan.result.command); scan.terminal := code; scan.first := issue
+  ELSE
+    IF scan.pending >= 0 THEN
+      k := scan.pending; scan.pending := -1;
+      code := Apply(s, options, scan.result, working, TRUE, issue, k, token, FALSE,
+                    scan.pendingIndex, scan.pendingOffset, i, 0);
+      IF code = Ok THEN scan.option := k END
+    ELSIF ~scan.stopped & (token = "--") THEN
+      IF scan.operandsFirst & (scan.result.count > 0) THEN code := Fail(issue, InvalidArgs, i, 0, "", scan.result.command)
+      ELSE scan.stopped := TRUE END
+    (* Long-option prefix: see ../LIMITS.md#long-option-prefix. *)
+    ELSIF ~scan.stopped & (LEN(token) > 2) & (token[0] = "-") & (token[1] = "-") THEN
+      IF scan.operandsFirst & (scan.result.count > 0) THEN
+        code := Fail(issue, InvalidArgs, i, 0, "", scan.result.command)
+      ELSE
+        (* Long-option prefix: see ../LIMITS.md#long-option-prefix. *)
         j := 2; WHILE (j < LEN(token)) & (token[j] # "=") DO INC(j) END;
-        valid := Text.Substr(token, 2, j-2, name); ASSERT(valid);
-        IF (name = "help") & (j = LEN(token)) THEN code := HelpRequested
+        valid := T.Substr(token, 2, j-2, name); ASSERT(valid);
+        IF (name = "help") & (j = LEN(token)) THEN code := Fail(issue, HelpRequested, i, 2, name, scan.result.command)
         ELSE
-          k := FindOption(spec, name);
-          IF k < 0 THEN code := Fail(issue, UnknownOption, i, 2, name, r.command)
-          ELSIF (LEN(spec.options[k].scope) > 0) & (spec.options[k].scope # r.command) THEN
-            code := Fail(issue, UnknownOption, i, 2, name, r.command)
-          ELSIF (spec.options[k].kind = FlagKind) & (j < LEN(token)) THEN
-            code := Fail(issue, InvalidValue, i, j, name, r.command)
-          ELSIF spec.options[k].kind = FlagKind THEN
-            code := Apply(spec, r, issue, k, "", i, 2, i, j)
-          ELSE
-            valueIndex := i; valueOffset := j+1;
-            IF j < LEN(token) THEN valid := Text.Substr(token, j+1, LEN(token)-j-1, val); ASSERT(valid)
-            ELSIF i+1 >= count THEN code := Fail(issue, MissingValue, i, j, name, r.command)
-            ELSE INC(i); val := args[i]; valueIndex := i; valueOffset := 0 END;
-            IF code = Ok THEN
-              IF LEN(val) > MaxScalar THEN code := Fail(issue, TooMany, valueIndex, MaxScalar, name, r.command)
-              ELSE code := Apply(spec, r, issue, k, val, optionIndex, 2, valueIndex, valueOffset) END
+          k := FindOption(s, options, name);
+          IF k < 0 THEN code := Fail(issue, UnknownOption, i, 2, name, scan.result.command)
+          ELSIF options[k].kind = FlagKind THEN
+            IF j < LEN(token) THEN code := Fail(issue, InvalidValue, i, j, name, scan.result.command)
+            ELSE code := Apply(s, options, scan.result, working, TRUE, issue, k, "", FALSE, i, 2, i, j);
+              IF code = Ok THEN scan.option := k END
             END
-          END
+          ELSIF j < LEN(token) THEN
+            valid := T.Substr(token, j+1, LEN(token)-j-1, val); ASSERT(valid);
+            code := Apply(s, options, scan.result, working, TRUE, issue, k, val, TRUE, i, 2, i, j+1);
+            IF code = Ok THEN scan.option := k END
+          ELSE scan.pending := k; scan.pendingIndex := i; scan.pendingOffset := 2; scan.pendingMissingOffset := j END
         END
-      ELSIF ~stop & (LEN(token) > 1) & (token[0] = "-") THEN
+      END
+    ELSIF ~scan.stopped & (LEN(token) > 1) & (token[0] = "-") THEN
+      IF scan.operandsFirst & (scan.result.count > 0) THEN
+        code := Fail(issue, InvalidArgs, i, 0, "", scan.result.command)
+      ELSE
         j := 1;
         WHILE (j < LEN(token)) & (code = Ok) DO
-          valid := Text.Substr(token, j, 1, short); ASSERT(valid); optionOffset := j;
-          IF short = "h" THEN code := HelpRequested
+          valid := T.Substr(token, j, 1, short); ASSERT(valid); offset := j;
+          IF short = "h" THEN code := Fail(issue, HelpRequested, i, j, "help", scan.result.command)
           ELSE
-            k := -1; q := 0;
-            WHILE (q < spec.nOptions) & (k < 0) DO
-              IF spec.options[q].short = short THEN k := q END; INC(q)
-            END;
-            IF k < 0 THEN code := Fail(issue, UnknownOption, i, j, short, r.command)
-            ELSIF (LEN(spec.options[k].scope) > 0) & (spec.options[k].scope # r.command) THEN
-              code := Fail(issue, UnknownOption, i, j, spec.options[k].name, r.command)
-            ELSIF spec.options[k].kind = FlagKind THEN code := Apply(spec, r, issue, k, "", i, j, i, j)
+            k := FindShort(s, options, short);
+            IF k < 0 THEN code := Fail(issue, UnknownOption, i, j, short, scan.result.command)
+            ELSIF options[k].kind = FlagKind THEN
+              code := Apply(s, options, scan.result, working, TRUE, issue, k, "", FALSE, i, j, i, j);
+              IF code = Ok THEN scan.option := k END
             ELSE
-              valueIndex := i; valueOffset := j+1;
-              IF j+1 < LEN(token) THEN valid := Text.Substr(token, j+1, LEN(token)-j-1, val); ASSERT(valid)
-              ELSIF i+1 >= count THEN code := Fail(issue, MissingValue, i, j, spec.options[k].name, r.command)
-              ELSE INC(i); val := args[i]; valueIndex := i; valueOffset := 0 END;
-              IF code = Ok THEN
-                IF LEN(val) > MaxScalar THEN code := Fail(issue, TooMany, valueIndex, MaxScalar, spec.options[k].name, r.command)
-                ELSE code := Apply(spec, r, issue, k, val, optionIndex, optionOffset, valueIndex, valueOffset) END
-              END;
+              equals := j+1 < LEN(token);
+              IF equals THEN
+                valid := T.Substr(token, j+1, LEN(token)-j-1, val); ASSERT(valid);
+                code := Apply(s, options, scan.result, working, TRUE, issue, k, val, TRUE, i, offset, i, j+1);
+                IF code = Ok THEN scan.option := k END
+              ELSE scan.pending := k; scan.pendingIndex := i; scan.pendingOffset := j; scan.pendingMissingOffset := j END;
               j := LEN(token)
             END
           END;
           INC(j)
         END
-      ELSIF ~stop & (spec.nCommands > 0) & (LEN(r.command) = 0) THEN
-        matched := FindCommand(spec, token) >= 0;
-        IF matched THEN r.command := token ELSE code := Fail(issue, UnknownCommand, i, 0, "", "") END
-      ELSE
-        r.positionals[r.count] := token; INC(r.count)
-      END;
-      IF (code # Ok) & (code # HelpRequested) & (k >= 0) THEN issue.expected := spec.options[k].kind END;
-      INC(i)
+      END
+    ELSIF ~scan.stopped & (s.nCommands > 0) & (LEN(scan.result.command) = 0) THEN
+      IF FindCommand(s, commands, token) >= 0 THEN scan.result.command := token
+      ELSE code := Fail(issue, UnknownCommand, i, 0, "", "") END
+    ELSE
+      j := scan.result.count;
+      IF (j >= LEN(positionals)) OR (retainIndices & (j >= LEN(indices))) THEN code := Fail(issue, NoSpace, i, 0, "", "")
+      ELSE positionals[j] := token; IF retainIndices THEN indices[j] := i END; INC(scan.result.count); scan.operand := j END
     END;
-    IF (code = Ok) & (spec.nCommands > 0) & (LEN(r.command) = 0) THEN
-      code := Fail(issue, UnknownCommand, count, 0, "", "")
-    END;
-    IF code = Ok THEN result := r END
+    IF (code # Ok) & (k >= 0) THEN issue.expected := options[k].kind END;
+    INC(scan.index); scan.result.arguments := scan.index; scan.terminal := code; scan.first := issue
   END
-RETURN code END Parse;
+RETURN code END Feed;
 
-PROCEDURE Present*(result: Result; name: STRING): BOOLEAN;
-VAR i: INTEGER; found: BOOLEAN;
-BEGIN
-  i := 0; found := FALSE;
-  WHILE i < result.nOptions DO
-    IF (result.entries[i].name = name) & result.entries[i].present THEN found := TRUE END; INC(i)
-  END
-RETURN found END Present;
+(** Feeds one argument and records original indices in caller-owned storage. *)
+PROCEDURE FeedWith*(VAR scan: Scanner; s: SpecState; options: ARRAY OF Option;
+                    commands: ARRAY OF CommandSpec; token: STRING; VAR working: ARRAY OF Entry;
+                    VAR positionals: ARRAY OF STRING; VAR indices: ARRAY OF INTEGER;
+                    VAR issue: Issue): INTEGER;
+RETURN Feed(scan, s, options, commands, token, working, positionals, indices, TRUE, issue) END FeedWith;
 
-PROCEDURE GetInt*(result: Result; name: STRING; VAR value: INTEGER): BOOLEAN;
-VAR i: INTEGER; found: BOOLEAN;
+(** Finishes a scan and commits its staged result only on success. *)
+PROCEDURE FinishWith*(VAR scan: Scanner; s: SpecState; options: ARRAY OF Option;
+                      working: ARRAY OF Entry; stagedPositionals: ARRAY OF STRING;
+                      stagedIndices: ARRAY OF INTEGER; VAR result: ResultState;
+                      VAR entries: ARRAY OF Entry; VAR positionals: ARRAY OF STRING;
+                      VAR indices: ARRAY OF INTEGER; VAR issue: Issue): INTEGER;
+VAR i, code: INTEGER; blank: Issue;
 BEGIN
-  i := 0; found := FALSE;
-  WHILE i < result.nOptions DO
-    IF (result.entries[i].name = name) & result.entries[i].present & (result.entries[i].kind = IntegerKind) THEN
-      value := result.entries[i].number; found := TRUE
-    END;
-    INC(i)
-  END
-RETURN found END GetInt;
-
-PROCEDURE Positional*(result: Result; index: INTEGER; VAR value: STRING): BOOLEAN;
-VAR ok: BOOLEAN;
-BEGIN
-  ok := (index >= 0) & (index < result.count);
-  IF ok THEN value := result.positionals[index] END
-RETURN ok END Positional;
-PROCEDURE Selected*(result: Result): STRING; RETURN result.command END Selected;
-
-PROCEDURE Append(VAR out: HelpBuffer; text: STRING);
-VAR i, status: INTEGER;
-BEGIN
-  i := 0;
-  WHILE (i < LEN(text)) & out.valid DO
-    status := UTF8.Encode(out.data, out.n, ORD(text[i]));
-    IF status # UTF8.Ok THEN out.valid := FALSE END;
-    INC(i)
-  END
-END Append;
-
-PROCEDURE Newline(VAR out: HelpBuffer);
-BEGIN
-  IF out.n < LEN(out.data) THEN out.data[out.n] := 10; INC(out.n) ELSE out.valid := FALSE END
-END Newline;
-
-PROCEDURE Help*(spec: Spec; program: STRING; VAR dst: ARRAY OF BYTE; VAR needed: INTEGER): INTEGER;
-VAR out: HelpBuffer; i, status: INTEGER;
-BEGIN
-  out.valid := TRUE; out.n := 0;
-  IF ~spec.initialized OR (LEN(program) > MaxScalar) THEN status := InvalidSpec
+  code := scan.terminal; issue := blank; issue.index := -1; issue.offset := -1;
+  IF ~scan.initialized THEN code := Fail(issue, InvalidArgs, -1, -1, "", "")
+  ELSIF code # Ok THEN issue := scan.first
+  ELSIF scan.finished THEN code := Fail(issue, InvalidArgs, -1, -1, "", "")
+  ELSIF ~s.initialized OR (s.nOptions # scan.result.nOptions) OR (s.nOptions > LEN(options)) OR
+        (s.nOptions > LEN(working)) OR (scan.result.count > LEN(stagedPositionals)) OR
+        (scan.result.count > LEN(stagedIndices)) THEN
+    code := Fail(issue, InvalidArgs, scan.index, 0, "", ""); scan.terminal := code; scan.first := issue; scan.finished := TRUE
   ELSE
-    Append(out, "Usage: "); Append(out, program);
-    IF spec.nCommands > 0 THEN Append(out, " <command>") END;
-    Append(out, " [options]"); Newline(out);
-    IF spec.nCommands > 0 THEN
-      Append(out, "Commands:"); Newline(out);
-      FOR i := 0 TO spec.nCommands-1 DO
-        Append(out, "  "); Append(out, spec.commands[i].name); Append(out, "  ");
-        Append(out, spec.commands[i].help); Newline(out)
-      END
+    IF scan.pending >= 0 THEN
+      i := scan.pending; code := Fail(issue, MissingValue, scan.pendingIndex, scan.pendingMissingOffset, options[i].name, scan.result.command);
+      issue.expected := options[i].kind
+    ELSIF (s.nCommands > 0) & (LEN(scan.result.command) = 0) THEN
+      code := Fail(issue, UnknownCommand, scan.index, 0, "", "")
+    ELSIF (LEN(entries) < s.nOptions) OR (LEN(positionals) < scan.result.count) OR
+          (LEN(indices) < scan.result.count) THEN code := Fail(issue, NoSpace, -1, -1, "", "")
+    ELSE
+      FOR i := 0 TO s.nOptions-1 DO entries[i] := working[i] END;
+      FOR i := 0 TO scan.result.count-1 DO positionals[i] := stagedPositionals[i]; indices[i] := stagedIndices[i] END;
+      result := scan.result
     END;
-    Append(out, "Options:"); Newline(out);
-    FOR i := 0 TO spec.nOptions-1 DO
-      IF ~spec.options[i].hidden THEN
-        Append(out, "  --"); Append(out, spec.options[i].name);
-        IF LEN(spec.options[i].short) > 0 THEN Append(out, " (-"); Append(out, spec.options[i].short); Append(out, ")") END;
-        IF spec.options[i].kind = IntegerKind THEN Append(out, " <integer>") END;
-        IF LEN(spec.options[i].scope) > 0 THEN Append(out, " ["); Append(out, spec.options[i].scope); Append(out, "]") END;
-        Append(out, "  "); Append(out, spec.options[i].help); Newline(out)
-      END
-    END;
-    Append(out, "  --help (-h)  Show help"); Newline(out);
-    needed := out.n;
-    IF ~out.valid THEN status := InvalidSpec
-    ELSIF out.n > LEN(dst) THEN status := NoSpace
-    ELSE FOR i := 0 TO out.n-1 DO dst[i] := out.data[i] END; status := Ok END
+    scan.terminal := code; scan.first := issue; scan.finished := TRUE
   END
-RETURN status END Help;
+RETURN code END FinishWith;
+
+(** Parses with caller-owned declaration, result and working storage. Working arrays must not alias outputs. *)
+PROCEDURE ParseWith*(s: SpecState; options: ARRAY OF Option; commands: ARRAY OF CommandSpec;
+                     args: ARRAY OF STRING; count: INTEGER; VAR result: ResultState;
+                     VAR entries, working: ARRAY OF Entry; VAR positionals, workingPositionals: ARRAY OF STRING;
+                     VAR issue: Issue): INTEGER;
+VAR scan: Scanner; blank: Issue; unused: ARRAY 1 OF INTEGER; i, code, k: INTEGER;
+BEGIN
+  issue := blank; issue.index := -1; issue.offset := -1;
+  IF ~s.initialized OR (s.nOptions < 0) OR (s.nOptions > LEN(options)) OR
+     (s.nCommands < 0) OR (s.nCommands > LEN(commands)) THEN code := Fail(issue, InvalidSpec, -1, -1, "", "")
+  ELSIF (count < 0) OR (count > LEN(args)) THEN code := Fail(issue, InvalidArgs, -1, -1, "", "")
+  ELSIF (LEN(entries) < s.nOptions) OR (LEN(working) < s.nOptions) THEN code := Fail(issue, NoSpace, -1, -1, "", "")
+  ELSE
+    code := BeginWith(scan, s, options, commands, working, FALSE, issue); i := 0;
+    WHILE (i < count) & (code = Ok) DO
+      code := Feed(scan, s, options, commands, args[i], working, workingPositionals, unused, FALSE, issue); INC(i)
+    END;
+    IF code = Ok THEN
+      IF scan.pending >= 0 THEN
+        k := scan.pending; code := Fail(issue, MissingValue, scan.pendingIndex, scan.pendingMissingOffset, options[k].name, scan.result.command);
+        issue.expected := options[k].kind
+      ELSIF (s.nCommands > 0) & (LEN(scan.result.command) = 0) THEN code := Fail(issue, UnknownCommand, count, 0, "", "")
+      ELSIF scan.result.count > LEN(positionals) THEN code := Fail(issue, NoSpace, -1, -1, "", "")
+      END
+    END;
+    IF code = Ok THEN
+      FOR i := 0 TO s.nOptions-1 DO entries[i] := working[i] END;
+      FOR i := 0 TO scan.result.count-1 DO positionals[i] := workingPositionals[i] END;
+      result := scan.result
+    END
+  END
+RETURN code END ParseWith;
+
+(** Number of accepted positional arguments. *)
+PROCEDURE PositionalCountWith*(result: ResultState): INTEGER; RETURN result.count END PositionalCountWith;
+(** Original zero-based index of a positional argument. *)
+PROCEDURE PositionalIndexWith*(result: ResultState; indices: ARRAY OF INTEGER; index: INTEGER; VAR value: INTEGER): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN ok := (index >= 0) & (index < result.count) & (index < LEN(indices)); IF ok THEN value := indices[index] END RETURN ok END PositionalIndexWith;
+
+(** Reports a parsed caller-owned option. *)
+PROCEDURE PresentWith*(result: ResultState; entries: ARRAY OF Entry; name: STRING): BOOLEAN;
+VAR i: INTEGER; found: BOOLEAN;
+BEGIN
+  i := 0; found := FALSE;
+  WHILE (i < result.nOptions) & (i < LEN(entries)) DO IF (entries[i].name = name) & entries[i].present THEN found := TRUE END; INC(i) END
+RETURN found END PresentWith;
+
+(** Retrieves a parsed integer without changing value when it is absent. *)
+PROCEDURE GetIntWith*(result: ResultState; entries: ARRAY OF Entry; name: STRING; VAR value: INTEGER): BOOLEAN;
+VAR i: INTEGER; found: BOOLEAN;
+BEGIN
+  i := 0; found := FALSE;
+  WHILE (i < result.nOptions) & (i < LEN(entries)) DO
+    IF (entries[i].name = name) & entries[i].present & (entries[i].kind = IntegerKind) THEN value := entries[i].number; found := TRUE END;
+    INC(i)
+  END
+RETURN found END GetIntWith;
+
+(** Retrieves a parsed text option without changing value when it is absent. *)
+PROCEDURE GetTextWith*(result: ResultState; entries: ARRAY OF Entry; name: STRING; VAR value: STRING): BOOLEAN;
+VAR i: INTEGER; found: BOOLEAN;
+BEGIN
+  i := 0; found := FALSE;
+  WHILE (i < result.nOptions) & (i < LEN(entries)) DO
+    IF (entries[i].name = name) & entries[i].present & (entries[i].kind = TextKind) THEN value := entries[i].text; found := TRUE END;
+    INC(i)
+  END
+RETURN found END GetTextWith;
+
+(** Retrieves a positional argument from caller-owned storage. *)
+PROCEDURE PositionalWith*(result: ResultState; positionals: ARRAY OF STRING; index: INTEGER; VAR value: STRING): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN ok := (index >= 0) & (index < result.count) & (index < LEN(positionals)); IF ok THEN value := positionals[index] END RETURN ok END PositionalWith;
+
+(** Returns the caller-owned selected command. *)
+PROCEDURE SelectedWith*(result: ResultState): STRING; RETURN result.command END SelectedWith;
+(** Returns accepted input count, useful for application-owned stand-alone policies. *)
+PROCEDURE ArgumentCountWith*(result: ResultState): INTEGER; RETURN result.arguments END ArgumentCountWith;
+
+PROCEDURE TextSize(text: STRING): INTEGER;
+VAR i, n, c: INTEGER;
+BEGIN
+  n := 0;
+  FOR i := 0 TO LEN(text)-1 DO
+    c := ORD(text[i]); IF c < 128 THEN INC(n) ELSIF c < 2048 THEN n := n+2
+    ELSIF c < 65536 THEN n := n+3 ELSE n := n+4 END
+  END
+RETURN n END TextSize;
+PROCEDURE NeedText(VAR needed: INTEGER; text: STRING); BEGIN needed := needed + TextSize(text) END NeedText;
+PROCEDURE PutText(VAR dst: ARRAY OF BYTE; VAR at: INTEGER; text: STRING);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO LEN(text)-1 DO ASSERT(UTF8.Encode(dst, at, ORD(text[i])) = UTF8.Ok) END END PutText;
+PROCEDURE NeedLine(VAR needed: INTEGER; text: STRING); BEGIN NeedText(needed, text); INC(needed) END NeedLine;
+PROCEDURE PutLine(VAR dst: ARRAY OF BYTE; VAR at: INTEGER; text: STRING);
+BEGIN PutText(dst, at, text); dst[at] := 10; INC(at) END PutLine;
+
+(** Generates help directly into caller bytes, leaving a short buffer untouched. *)
+PROCEDURE HelpWith*(s: SpecState; options: ARRAY OF Option; commands: ARRAY OF CommandSpec;
+                    program: STRING; VAR dst: ARRAY OF BYTE; VAR needed: INTEGER): INTEGER;
+VAR i, at, status: INTEGER;
+BEGIN
+  needed := 0;
+  IF ~s.initialized OR (s.nOptions < 0) OR (s.nOptions > LEN(options)) OR
+     (s.nCommands < 0) OR (s.nCommands > LEN(commands)) THEN status := InvalidSpec
+  ELSE
+    NeedText(needed, "Usage: "); NeedText(needed, program); IF s.nCommands > 0 THEN NeedText(needed, " <command>") END;
+    NeedLine(needed, " [options]");
+    IF s.nCommands > 0 THEN
+      NeedLine(needed, "Commands:"); FOR i := 0 TO s.nCommands-1 DO
+        NeedText(needed, "  "); NeedText(needed, commands[i].name); NeedText(needed, "  "); NeedLine(needed, commands[i].help)
+      END
+    END;
+    NeedLine(needed, "Options:");
+    FOR i := 0 TO s.nOptions-1 DO IF ~options[i].hidden THEN
+      NeedText(needed, "  --"); NeedText(needed, options[i].name);
+      IF LEN(options[i].short) > 0 THEN NeedText(needed, " (-"); NeedText(needed, options[i].short); NeedText(needed, ")") END;
+      IF options[i].kind = IntegerKind THEN NeedText(needed, " <integer>") ELSIF options[i].kind = TextKind THEN NeedText(needed, " <text>") END;
+      IF LEN(options[i].scope) > 0 THEN NeedText(needed, " ["); NeedText(needed, options[i].scope); NeedText(needed, "]") END;
+      NeedText(needed, "  "); NeedLine(needed, options[i].help)
+    END END;
+    NeedLine(needed, "  --help (-h)  Show help");
+    IF needed > LEN(dst) THEN status := NoSpace
+    ELSE
+      at := 0; PutText(dst, at, "Usage: "); PutText(dst, at, program); IF s.nCommands > 0 THEN PutText(dst, at, " <command>") END;
+      PutLine(dst, at, " [options]");
+      IF s.nCommands > 0 THEN
+        PutLine(dst, at, "Commands:"); FOR i := 0 TO s.nCommands-1 DO
+          PutText(dst, at, "  "); PutText(dst, at, commands[i].name); PutText(dst, at, "  "); PutLine(dst, at, commands[i].help)
+        END
+      END;
+      PutLine(dst, at, "Options:");
+      FOR i := 0 TO s.nOptions-1 DO IF ~options[i].hidden THEN
+        PutText(dst, at, "  --"); PutText(dst, at, options[i].name);
+        IF LEN(options[i].short) > 0 THEN PutText(dst, at, " (-"); PutText(dst, at, options[i].short); PutText(dst, at, ")") END;
+        IF options[i].kind = IntegerKind THEN PutText(dst, at, " <integer>") ELSIF options[i].kind = TextKind THEN PutText(dst, at, " <text>") END;
+        IF LEN(options[i].scope) > 0 THEN PutText(dst, at, " ["); PutText(dst, at, options[i].scope); PutText(dst, at, "]") END;
+        PutText(dst, at, "  "); PutLine(dst, at, options[i].help)
+      END END;
+      PutLine(dst, at, "  --help (-h)  Show help");
+      status := Ok
+    END
+  END
+RETURN status END HelpWith;
+
+(** Starts a legacy fixed declaration. *)
+PROCEDURE Init*(VAR spec: Spec); BEGIN InitWith(spec.state) END Init;
+(** Adds a legacy fixed command. *)
+PROCEDURE Command*(VAR spec: Spec; name, help: STRING): INTEGER;
+VAR status: INTEGER;
+BEGIN status := CommandWith(spec.state, spec.commands, name, help); IF status = NoSpace THEN status := TooMany END RETURN status END Command;
+(** Selects a legacy fixed command scope. *)
+PROCEDURE Scope*(VAR spec: Spec; name: STRING): INTEGER; RETURN ScopeWith(spec.state, spec.commands, name) END Scope;
+(** Adds a legacy fixed flag. *)
+PROCEDURE Flag*(VAR spec: Spec; name, short, help: STRING): INTEGER;
+VAR status: INTEGER;
+BEGIN status := FlagWith(spec.state, spec.options, name, short, help); IF status = NoSpace THEN status := TooMany END RETURN status END Flag;
+(** Adds a legacy fixed bounded integer option. *)
+PROCEDURE Integer*(VAR spec: Spec; name, short: STRING; low, high: INTEGER; help: STRING): INTEGER;
+VAR status: INTEGER;
+BEGIN status := IntegerWith(spec.state, spec.options, name, short, low, high, help); IF status = NoSpace THEN status := TooMany END RETURN status END Integer;
+(** Adds a text option; dash-leading separate values need equals syntax. *)
+PROCEDURE Text*(VAR spec: Spec; name, short, help: STRING): INTEGER;
+VAR status: INTEGER;
+BEGIN status := TextWith(spec.state, spec.options, name, short, help, FALSE); IF status = NoSpace THEN status := TooMany END RETURN status END Text;
+(** Adds a text option with its own dash-leading separate-value policy. *)
+PROCEDURE TextWithDash*(VAR spec: Spec; name, short, help: STRING; allowLeadingDash: BOOLEAN): INTEGER;
+VAR status: INTEGER;
+BEGIN status := TextWith(spec.state, spec.options, name, short, help, allowLeadingDash); IF status = NoSpace THEN status := TooMany END RETURN status END TextWithDash;
+(** Hides a legacy fixed option from generated help. *)
+PROCEDURE Hide*(VAR spec: Spec; name: STRING): INTEGER; RETURN HideWith(spec.state, spec.options, name) END Hide;
+(** Parses into a legacy fixed result. *)
+PROCEDURE Parse*(spec: Spec; args: ARRAY OF STRING; count: INTEGER; VAR result: Result; VAR issue: Issue): INTEGER;
+BEGIN RETURN ParseWith(spec.state, spec.options, spec.commands, args, count, result.state,
+  result.entries, result.scratchEntries, result.positionals, result.scratchPositionals, issue) END Parse;
+(** Reports a legacy fixed option. *)
+PROCEDURE Present*(result: Result; name: STRING): BOOLEAN; RETURN PresentWith(result.state, result.entries, name) END Present;
+(** Retrieves a legacy fixed integer. *)
+PROCEDURE GetInt*(result: Result; name: STRING; VAR value: INTEGER): BOOLEAN; RETURN GetIntWith(result.state, result.entries, name, value) END GetInt;
+(** Retrieves a legacy fixed text option. *)
+PROCEDURE GetText*(result: Result; name: STRING; VAR value: STRING): BOOLEAN; RETURN GetTextWith(result.state, result.entries, name, value) END GetText;
+(** Retrieves a legacy fixed positional argument. *)
+PROCEDURE Positional*(result: Result; index: INTEGER; VAR value: STRING): BOOLEAN; RETURN PositionalWith(result.state, result.positionals, index, value) END Positional;
+(** Returns the legacy fixed selected command. *)
+PROCEDURE Selected*(result: Result): STRING; RETURN SelectedWith(result.state) END Selected;
+(** Returns the accepted legacy fixed input count. *)
+PROCEDURE ArgumentCount*(result: Result): INTEGER; RETURN ArgumentCountWith(result.state) END ArgumentCount;
+(** Generates legacy fixed help directly into caller bytes. *)
+PROCEDURE Help*(spec: Spec; program: STRING; VAR dst: ARRAY OF BYTE; VAR needed: INTEGER): INTEGER;
+RETURN HelpWith(spec.state, spec.options, spec.commands, program, dst, needed) END Help;
 END CLI.
